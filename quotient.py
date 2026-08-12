@@ -28,30 +28,30 @@ quotient, top surface
 quotient, track plane
     the same on ``y = y_c``, the vertical cut down the scan line, which is where
     the melt pool's depth lives.
-scan line
-    a single row of that surface through the beam centre: the raw field, the
-    divisor, and the quotient together, each normalised to its own maximum,
-    because the question is whether the quotient is a *different shape* from the
-    field -- a constant factor is something the network's output scale absorbs
-    for free and cannot be what makes one gate better than another.
-
-    The divisor is on that panel because it is the answer to the obvious
+scan line, in Kelvin
+    a single row of that surface through the beam centre: the raw field and the
+    quotient, both in Kelvin, on one scale shared by every column. Nothing is
+    normalised -- scaling each curve to its own peak makes four very differently
+    sized targets draw on top of each other.
+scan line, the divisor
+    the divisor on its own row, because it is dimensionless and the two above are
+    in Kelvin. It is here because it is the answer to the obvious
     objection. Dividing a field by something that resembles it ought to leave
     something flat, and it does not: with ``p`` at the value ``cgmlp`` learns,
     ``F + p`` runs only from 0.79 to 1.79 across the whole plate while the field
     varies twentyfold over the region that is hot at all. A divisor that spans
     2.3x cannot flatten a numerator that spans 20x, so most of the field's shape
     survives into the quotient by arithmetic. Its legend entry gives the range it
-    really spans, which normalising the curve would otherwise hide.
+    really spans.
 
     Lowering ``p`` does not fix this -- it makes the quotient far worse, because
     both envelopes die faster in the wake than the field does and ``1/F`` then
     blows up there. That is what ``p`` is for.
 
-The ``none`` column is the control: ``F = p`` is constant, so its quotient is the
-raw field rescaled, which is exactly what ``cmlp`` sees.
+The ``cmlp`` column is the control: ``F = p`` is constant, so its quotient is
+the raw field rescaled, which is exactly what ``cmlp`` sees.
 
-The ``psource`` column is :mod:`models.cjjmlp`, which is ``cjmlp`` with the soft
+The ``cjjmlp`` column is :mod:`models.cjjmlp`, which is ``cjmlp`` with the soft
 core confined to the ``1/r`` divisor so that the envelope peaks on the beam
 instead of 3.20 mm behind it. Its divisor row is the one to read: removing the
 soft core from the exponent leaves the leading edge decaying over the bare
@@ -84,35 +84,64 @@ from dataset import MM, DATA_ROOT, Grid, find_grid
 from models.cgmlp.laser import LASER_Y, beam_centre_x, beam_gaussian
 from models.cjmlp.laser import moving_source
 from models.cjjmlp.laser import moving_source as point_source
+from models.csmlp.laser import moving_source as spread_source
 from utils import DEFAULT_FIGURES_DIR
 
 AMBIENT_TEMPERATURE = 298.0
 
-# The floors the two models actually learn, read off
-# `checkpoints/{cgmlp,cjmlp}/*-ex1-*.pt`. `none` has no envelope, so its floor is
-# only an output scale and any positive value says the same thing.
-LEARNED_OFFSET = {"none": 1.0, "gaussian": 0.787, "source": 0.721, "psource": 0.663}
+# The floor each column's divisor is built with.
+#
+# `cmlp` and `cgmlp` use what their `64x3-175W` checkpoints learned, so the gate a
+# trained model divides by is the one drawn. `cmlp` has no envelope, so its floor
+# is only an output scale -- the quotient is dT/p whatever it is -- and any
+# positive value draws the same shape.
+#
+# `cjmlp` is pinned at 0.1 rather than its learned 0.681, so that it sits on the
+# same floor as the two below it. That makes three of the five columns comparable
+# at one floor and two not; the panel titles carry each column's number.
+#
+# `cjjmlp` and `csmlp` are pinned at 0.1 instead: their checkpoints have been
+# removed pending a retrain at that floor, so there is no learned value to read.
+# The floor has to do real work for these two, because both envelopes underflow to
+# exactly zero away from the beam and there is nothing else to divide by there.
+# Sweeping it: cjjmlp's quotient peaks at 217 000 K at 1e-4, 24 700 K at 1e-2 and
+# 2 640 K at 0.1; csmlp's at 4 331, 1 710 and 1 174. The printed peaks say where
+# any given choice lands.
+LEARNED_OFFSET = {
+    "cmlp": 1.0,          # arbitrary, see above
+    "cgmlp": 0.786957,    # cgmlp-64x3-175W-20260715-160327.pt
+    "cjmlp": 0.1,         # pinned, to match the p0.1 runs
+    "cjjmlp": 0.1,        # pinned, awaiting a retrain at this floor
+    "csmlp": 0.1,         # pinned, awaiting a retrain at this floor
+}
+
+# Kept as a hook for a floor the figure has to substitute for one a model cannot
+# be drawn at. Empty now that cjjmlp and csmlp are pinned rather than read.
+PLOT_OFFSET: dict[str, float] = {}
 
 ENVELOPE = {
-    "none": None,
-    "gaussian": beam_gaussian,
-    "source": moving_source,
-    "psource": point_source,
+    "cmlp": None,
+    "cgmlp": beam_gaussian,
+    "cjmlp": moving_source,
+    "cjjmlp": point_source,
+    "csmlp": spread_source,
 }
 
 COLUMN_TITLE = {
-    "none": r"no gate    $F = p$",
-    "gaussian": r"cgmlp    $F = g + p$",
-    "source": r"cjmlp    $F = j + p$",
-    "psource": r"cjjmlp    $F = j' + p$",
+    "cmlp": r"cmlp   no gate,  $F = p$",
+    "cgmlp": r"cgmlp    $F = g + p$",
+    "cjmlp": r"cjmlp    $F = j + p$",
+    "cjjmlp": r"cjjmlp    $F = j' + p$",
+    "csmlp": r"csmlp    $F = j_s + p$",
 }
 
 RAW_COLOUR = "#2a78d6"
 QUOTIENT_COLOUR = {
-    "none": "#2a78d6",
-    "gaussian": "#eb6834",
-    "source": "#1baf7a",
-    "psource": "#4a3aa7",
+    "cmlp": "#2a78d6",
+    "cgmlp": "#eb6834",
+    "cjmlp": "#1baf7a",
+    "cjjmlp": "#4a3aa7",
+    "csmlp": "#c98500",
 }
 # The divisor is a reference line, not a series, so it wears an ink rather than a
 # categorical slot -- and the slot it used to hold now belongs to the fourth gate.
@@ -126,7 +155,7 @@ FIGURE_DPI = 140
 def envelope_on(name: str, grid: Grid, time_index: int, offset: float) -> np.ndarray:
     """``[nz, ny, nx]`` of ``F + p`` over the whole grid at one time step.
 
-    ``none`` returns the constant ``p``: not a special case in the mathematics,
+    ``cmlp`` returns the constant ``p``: not a special case in the mathematics,
     just an envelope that is flat, which is what makes it the control.
     """
     if ENVELOPE[name] is None:
@@ -136,8 +165,11 @@ def envelope_on(name: str, grid: Grid, time_index: int, offset: float) -> np.nda
         [x.ravel(), y.ravel(), z.ravel(), np.full(x.size, float(grid.t[time_index]))],
         axis=1,
     )
-    field = ENVELOPE[name](torch.as_tensor(coords, dtype=torch.float64))
-    return field.reshape(x.shape).numpy() + offset
+    # Chunked: csmlp's gate carries 625 sources x 7 images per point, and the
+    # whole grid at once would ask for tens of gigabytes of intermediate.
+    tensor = torch.as_tensor(coords, dtype=torch.float64)
+    pieces = [ENVELOPE[name](tensor[s : s + 16384]) for s in range(0, tensor.size(0), 16384)]
+    return torch.cat(pieces).reshape(x.shape).numpy() + offset
 
 
 def _image(axis, values: np.ndarray, extent, title: str, vmax: float, cmap: str = "inferno"):
@@ -304,7 +336,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--gate",
         nargs="+",
         choices=tuple(ENVELOPE),
-        default=["none", "gaussian", "source", "psource"],
+        default=["cmlp", "cgmlp", "cjmlp", "cjjmlp", "csmlp"],
     )
     parser.add_argument(
         "--gate-offset",
@@ -322,7 +354,8 @@ def main(argv: list[str] | None = None) -> None:
     grid = find_grid(args.data_dir, args.power)
     time_index = int(np.abs(grid.t - args.time).argmin())
     offsets = {
-        name: (args.gate_offset if args.gate_offset is not None else LEARNED_OFFSET[name])
+        name: (args.gate_offset if args.gate_offset is not None
+               else PLOT_OFFSET.get(name, LEARNED_OFFSET[name]))
         for name in args.gate
     }
 

@@ -196,43 +196,59 @@ Three mechanisms, none of which ``beta`` on the full plate can express:
   failure ``models/cjmlp/laser.py`` records for ``sigma`` = 0.45 mm, and no
   target-side statistic can see it.
 
-The cause, measured
--------------------
+What is NOT the cause, measured
+-------------------------------
 ``argmin ||F M + b - Y||^2`` is not ``argmin ||M - (Y-b)/F||^2``. Expanding the
 first,
 
     ``||F M + b - Y||^2 = sum_i F_i^2 (M_i - M*_i)^2``
 
-so the objective the models actually descend is **weighted least squares on the
-quotient**, with weight ``F^2``, and this script's probe -- which fits the
-quotient directly -- descends the unweighted one. Isolating that weight needs
-``p`` and ``b`` frozen in *both* forms, otherwise one side is a joint
-optimisation over two extra parameters and the other is not. Done properly, at
-the real recipe (20 x 1000 x 8192, 64x3, ``p`` and ``b`` fixed at the values the
-free run converged to)::
+so the objective the models descend is weighted least squares on the quotient,
+with weight ``F^2``, while this script's probe fits the quotient unweighted. That
+looked like the answer, and it is not. Isolating the weight needs ``p`` and ``b``
+frozen in *both* arms, the repository's own model classes rather than a
+look-alike stack, and more than one seed, because the seed spread here is
+0.13-0.84 K. With all three::
 
-    gate       weighted   unweighted   the weight is worth
-    none          1.600        1.599         1.00x     <- control: F is constant,
-    gaussian      1.588        2.103         1.32x        so the weight is uniform
-    source        1.082        2.028         1.88x        and the two must agree
+    gate     objective   seed 42   seed 1   seed 2     mean   spread
+    cmlp     gated         1.981    1.253    1.635    1.623    0.728   <- control:
+    cmlp     quotient      2.033    1.191    1.672    1.632    0.843      F is
+                                                     1.01x               constant
+    cgmlp    gated         1.748    1.861    1.730    1.780    0.131
+    cgmlp    quotient      2.008    1.771    1.961    1.913    0.237
+                                                     1.08x
+    cjmlp    gated         1.811    1.436    1.728    1.658    0.376
+    cjmlp    quotient      1.800    1.338    1.992    1.710    0.654
+                                                     1.03x
 
-Read the middle column first: **unweighted, the two gates are a tie** -- 2.103
-against 2.028, three percent apart. Weighted, the moving source wins by 32%. So
-almost the whole of ``cjmlp``'s advantage over ``cgmlp`` is made by the weight,
-not by the quotient being a nicer target. Which is why nothing this script
-measures could have found it: every statistic here scores the quotient, and on
-the quotient the two gates are the same.
+The weight is worth 1.03-1.08x, against seed spreads three to six times larger.
+It is worth nothing. An earlier version of this docstring reported 1.32x and
+1.88x and concluded the weight was the whole story; that came from a single seed
+on a hand-built stack which reproduced ``cmlp`` at 2.35 K where the real class
+gives 1.69 K, and it is withdrawn.
 
-The weight is an importance weighting that follows the envelope, so it is worth
-something only where the envelope and the field overlap. Of the field's energy,
-the share sitting where the bare envelope exceeds 0.1 is 41.3% for the Gaussian
-(0.54% of the domain) and 85.7% for the moving source (22.2%). The Gaussian's
-``F^2`` is a uniform weight with a needle in it; the moving source's tracks the
-field.
+So the honest state of the question this script was written to answer:
 
-So ``beta`` is not merely insufficient, it is aimed at the wrong object. It says
-correctly that the quotient is a more even *target*, and the target is not what
-separates these models.
+* ``cjmlp`` beats ``cgmlp``, robustly -- 1.072-1.263 against 1.573-2.090 over
+  three seeds, non-overlapping.
+* **No target-side statistic predicts that.** Radial ``beta``, the centroid,
+  band-limited reconstruction weighted and unweighted, the stack's own NTK, the
+  crop-size scan and the envelope's reach over the field's energy all rank the
+  Gaussian at or above the moving source. These are deterministic computations,
+  so no amount of seeding rescues them.
+* The ``F^2`` weight does not explain it either (above).
+* Neither does the reparametrisation at fixed ``p``: freeze ``p`` and ``b`` and
+  the two gates come within each other's spread (1.780 against 1.658).
+
+What is left, untested: freezing ``p`` and ``b`` at the values the free run
+converged to makes the model *worse* than letting it find them (``cjmlp`` 1.658
+frozen against 1.204 free), so the gap may live in the trajectory ``p`` takes
+rather than in its value. ``cgmlp``'s ``p`` climbs from 0.5 to 0.86 and is still
+climbing at the end of training; ``cjmlp``'s settles near 0.69. That is a lead,
+not a finding.
+
+So ``beta`` is aimed at the wrong object. It says correctly that the quotient is
+a more even *target*, and the target is not what separates these models.
 
 Examples::
 
@@ -267,6 +283,7 @@ from dataset import MM, DATA_ROOT, Grid, find_grid
 from models.cgmlp.laser import BEAM_RADIUS, LASER_Y, beam_centre_x, beam_gaussian
 from models.cjmlp.laser import moving_source
 from models.cjjmlp.laser import moving_source as point_source
+from models.csmlp.laser import moving_source as spread_source
 from utils import DEFAULT_FIGURES_DIR, resolve_device, seed_everything
 
 # Matches models/cgmlp/train.py; only used to centre the field, so it is the same
@@ -283,6 +300,10 @@ SOURCE_COLOUR = "#1baf7a"
 # which matters because this series and the raw one are the two that a reader
 # most often wants to tell apart at a glance.
 POINT_SOURCE_COLOUR = "#4a3aa7"
+# Slot 4. The four-gate set is a line chart with line style as a second
+# encoding, so the adjacent pairlist applies and yellow is legal there; its
+# legend entry carries numbers, which is the relief the contrast rule asks for.
+SPREAD_SOURCE_COLOUR = "#c98500"
 INK_SECONDARY = "#52514e"
 GRID_COLOUR = "#9a9993"
 
@@ -300,31 +321,36 @@ def _ones(coords: Tensor) -> Tensor:
 
 
 ANALYTIC = {
-    "one": _ones,
-    "gaussian": beam_gaussian,
-    "source": moving_source,
-    "psource": point_source,
+    "cmlp": _ones,
+    "cgmlp": beam_gaussian,
+    "cjmlp": moving_source,
+    "cjjmlp": point_source,
+    "csmlp": spread_source,
 }
 
 ANALYTIC_LABEL = {
-    "one": r"raw  $\Delta T$",
-    "gaussian": r"$\Delta T / (g + \delta)$",
-    "source": r"$\Delta T / (j + \delta)$",
-    "psource": r"$\Delta T / (j' + \delta)$",
+    "cmlp": r"cmlp   raw  $\Delta T$",
+    "cgmlp": r"cgmlp  $\Delta T / (g + \delta)$",
+    "cjmlp": r"cjmlp  $\Delta T / (j + \delta)$",
+    "cjjmlp": r"cjjmlp $\Delta T / (j' + \delta)$",
+    "csmlp": r"csmlp  $\Delta T / (j_s + \delta)$",
 }
 
 ANALYTIC_COLOUR = {
-    "one": RAW_COLOUR,
-    "gaussian": GAUSSIAN_COLOUR,
-    "source": SOURCE_COLOUR,
-    "psource": POINT_SOURCE_COLOUR,
+    "cmlp": RAW_COLOUR,
+    "cgmlp": GAUSSIAN_COLOUR,
+    "cjmlp": SOURCE_COLOUR,
+    "cjjmlp": POINT_SOURCE_COLOUR,
+    "csmlp": SPREAD_SOURCE_COLOUR,
 }
 
-ANALYTIC_STYLE = {"one": "-", "gaussian": "--", "source": ":", "psource": "-."}
+ANALYTIC_STYLE = {"cmlp": "-", "cgmlp": "--", "cjmlp": ":", "cjjmlp": "-.",
+                  "csmlp": (0, (3, 1, 1, 1, 1, 1))}
 
 # The letter each factor goes by in the models' own docstrings: `g` for cgmlp's
 # Gaussian, `j` for cjmlp's moving-source field.
-ANALYTIC_SYMBOL = {"one": "1", "gaussian": "g", "source": "j", "psource": "j'"}
+ANALYTIC_SYMBOL = {"cmlp": "1", "cgmlp": "g", "cjmlp": "j", "cjjmlp": "j'",
+                   "csmlp": "js"}
 
 
 def analytic_volume(name: str, grid: Grid, time_index: int) -> np.ndarray:
@@ -347,8 +373,11 @@ def analytic_volume(name: str, grid: Grid, time_index: int) -> np.ndarray:
         ],
         axis=1,
     )
-    factor = ANALYTIC[name](torch.as_tensor(coords, dtype=torch.float64))
-    return factor.reshape(x.shape).numpy()
+    # Chunked: csmlp's gate carries 625 sources x 7 images per point, and asking
+    # for all 165 025 nodes at once would want tens of gigabytes of intermediate.
+    tensor = torch.as_tensor(coords, dtype=torch.float64)
+    pieces = [ANALYTIC[name](tensor[s : s + 16384]) for s in range(0, tensor.size(0), 16384)]
+    return torch.cat(pieces).reshape(x.shape).numpy()
 
 
 def analytic_field(name: str, grid: Grid, time_indices: Sequence[int]) -> np.ndarray:
@@ -693,7 +722,7 @@ def draw_spectra(
 
         for name in names:
             target = (
-                rise if name == "one" else normalised_target(rise, factors[name], delta)
+                rise if name == "cmlp" else normalised_target(rise, factors[name], delta)
             )
             spectrum = field_spectrum(target, grid, time_indices, box, transform)
             summary = summarise(spectrum, fit_lo, fit_hi)
@@ -704,7 +733,7 @@ def draw_spectra(
             colour = ANALYTIC_COLOUR[name]
             upper.loglog(
                 *curves[name],
-                ANALYTIC_STYLE[name],
+                linestyle=ANALYTIC_STYLE[name],
                 color=colour,
                 linewidth=2.0,
                 label=(
@@ -717,18 +746,18 @@ def draw_spectra(
             # clean power law, so it is drawn rather than only tabulated.
             upper.axvline(summary.centroid, color=colour, linewidth=1.0, alpha=0.45)
 
-        if "one" in curves:
-            reference_kappa, reference_power = curves["one"]
+        if "cmlp" in curves:
+            reference_kappa, reference_power = curves["cmlp"]
             lower.axhline(1.0, color=RAW_COLOUR, linewidth=2.0)
             for name in names:
-                if name == "one":
+                if name == "cmlp":
                     continue
                 kappa, power = curves[name]
                 shared = min(kappa.size, reference_kappa.size)
                 lower.semilogx(
                     kappa[:shared],
                     power[:shared] / reference_power[:shared],
-                    ANALYTIC_STYLE[name],
+                    linestyle=ANALYTIC_STYLE[name],
                     color=ANALYTIC_COLOUR[name],
                     linewidth=2.0,
                     marker="o",
@@ -817,7 +846,7 @@ def draw_delta_scan(
 
         span: list[float] = []
         for name in names:
-            if name == "one":
+            if name == "cmlp":
                 continue
             betas, centroids = [], []
             for delta in deltas:
@@ -832,7 +861,7 @@ def draw_delta_scan(
                 axes[row][column].plot(
                     deltas,
                     values,
-                    ANALYTIC_STYLE[name],
+                    linestyle=ANALYTIC_STYLE[name],
                     color=ANALYTIC_COLOUR[name],
                     linewidth=2.0,
                     marker="o",
@@ -928,7 +957,7 @@ def draw_crop_scan(
         thinnest = 10**9
         for name in names:
             target = (
-                rise if name == "one" else normalised_target(rise, factors[name], delta)
+                rise if name == "cmlp" else normalised_target(rise, factors[name], delta)
             )
             summary = summarise(
                 field_spectrum(target, grid, time_indices, box, transform), fit_lo, fit_hi
@@ -953,17 +982,19 @@ def draw_crop_scan(
         style = dict(
             color=ANALYTIC_COLOUR[name], linewidth=2.0, marker="o", markersize=4.5
         )
-        axis_beta.plot(half_widths, betas[name], ANALYTIC_STYLE[name], label=ANALYTIC_LABEL[name], **style)
-        axis_centroid.plot(half_widths, centroids[name], ANALYTIC_STYLE[name], **style)
-        if name != "one" and "one" in betas:
+        axis_beta.plot(half_widths, betas[name], linestyle=ANALYTIC_STYLE[name],
+                       label=ANALYTIC_LABEL[name], **style)
+        axis_centroid.plot(half_widths, centroids[name],
+                           linestyle=ANALYTIC_STYLE[name], **style)
+        if name != "cmlp" and "cmlp" in betas:
             axis_delta.plot(
                 half_widths,
-                np.array(betas[name]) - np.array(betas["one"]),
-                ANALYTIC_STYLE[name],
+                np.array(betas[name]) - np.array(betas["cmlp"]),
+                linestyle=ANALYTIC_STYLE[name],
                 label=ANALYTIC_LABEL[name],
                 **style,
             )
-    if "one" in betas:
+    if "cmlp" in betas:
         axis_delta.axhline(0.0, color=RAW_COLOUR, linewidth=2.0, label=r"raw $\Delta T$")
 
     for axis in (axis_beta, axis_delta, axis_centroid):
@@ -1309,15 +1340,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--analytic",
         nargs="+",
         choices=tuple(ANALYTIC),
-        default=["one", "gaussian", "source", "psource"],
+        default=["cmlp", "cgmlp", "cjmlp", "cjjmlp", "csmlp"],
         help="which factors to put on the spectrum figure; 'one' is the raw field",
     )
     parser.add_argument(
         "--delta",
         type=float,
         default=0.5,
-        help="the gate floor p of G = g + p, at which the spectra and the probes are "
-        "taken (default: the initial value cgmlp/cjmlp train from)",
+        help="the gate floor p of G = F + p, at which the spectra and the probes "
+        "are taken. The default is the value every model *starts* from, not the "
+        "one any of them learns -- the learned floors differ per gate (cgmlp "
+        "0.787, cjmlp 0.681, cjjmlp 0.662, csmlp 0.000001), so holding one value "
+        "across all of them is what makes the comparison a comparison. --delta-scan "
+        "sweeps it; see quotient.py for the per-model figure at the learned values",
     )
     parser.add_argument(
         "--delta-scan",
@@ -1373,8 +1408,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--train-analytic",
-        choices=("gaussian", "source", "psource"),
-        default="gaussian",
+        choices=("cgmlp", "cjmlp", "cjjmlp", "csmlp"),
+        default="cgmlp",
         help="which normalisation the second probe is trained on",
     )
     parser.add_argument(
@@ -1437,7 +1472,7 @@ def main(argv: list[str] | None = None) -> None:
     factors = {
         name: analytic_field(name, grid, time_indices)
         for name in args.analytic
-        if name != "one"
+        if name != "cmlp"
     }
     if not args.skip_training and args.train_analytic not in factors:
         factors[args.train_analytic] = analytic_field(args.train_analytic, grid, time_indices)
@@ -1473,7 +1508,7 @@ def main(argv: list[str] | None = None) -> None:
     deltas = args.delta_scan or list(np.logspace(-2.0, 1.0, 12))
     figure = draw_delta_scan(
         grid, rise, factors, time_indices, boxes,
-        [name for name in args.analytic if name != "one"],
+        [name for name in args.analytic if name != "cmlp"],
         deltas, transform, args.fit_lo, args.fit_hi,
     )
     path = out_dir / f"delta-scan_P{grid.power:g}{tag}_{stamp}.png"
