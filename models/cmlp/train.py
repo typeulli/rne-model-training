@@ -12,8 +12,10 @@ runs can be compared directly.
 The whole corpus is loaded into memory up front, split once into train and
 validation, and every step draws a random batch (with replacement) from the
 train split. An "epoch" is not a shuffled pass over every row; it is
-``--steps-per-epoch`` such batches, after which the model is scored against the
-full validation split and the best checkpoint is updated.
+``--steps-per-epoch`` such batches, after which the best checkpoint is updated.
+Validation itself runs on ``--log-every`` steps, which is finer than the epoch
+and starts at step 1, so the logged curve covers the whole run; the checkpoint
+still only ever changes at an epoch boundary.
 
 The validation RMSE is not expected to reach ``mlp``'s. The split is by row, so
 every power in the corpus appears in both halves, and the same ``(t, z, y, x)``
@@ -124,6 +126,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "rebuilds the network with the same one",
     )
     parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument(
+        "--log-every",
+        type=int,
+        default=250,
+        help="validation cadence in steps; the checkpoint is still chosen once per epoch",
+    )
     parser.add_argument("--scalar-every", type=int, default=25, help="TensorBoard loss cadence")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
@@ -225,6 +233,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"[setup] {args.epochs} epochs x {args.steps_per_epoch} steps x {args.batch_size} rows")
 
     step = 0
+    validated_at = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         progress = tqdm(
@@ -264,12 +273,29 @@ def main(argv: list[str] | None = None) -> None:
                 writer.add_scalar("loss/train", value, step)
                 writer.add_scalar("lr", current_lr, step)
                 progress.set_postfix(loss=f"{value:.3e}", best=f"{best.best:.1f}K")
+
+            # Scoring on its own cadence rather than only at the epoch
+            # boundary is what puts a point at step 1: a curve drawn against
+            # iterations now starts where the run does instead of a whole
+            # epoch in. `evaluate` draws no random numbers and the network
+            # carries no dropout, so the batch stream -- and the weights it
+            # produces -- are bit for bit what they were without this block.
+            if step % args.log_every == 0 or step == 1:
+                model.eval()
+                rmse, worst = evaluate(model, val_inputs, val_target)
+                model.train()
+                validated_at = step
+                writer.add_scalar("val/rmse", rmse, step)
+                writer.add_scalar("val/max_error", worst, step)
         progress.close()
 
-        model.eval()
-        rmse, worst = evaluate(model, val_inputs, val_target)
-        writer.add_scalar("val/rmse", rmse, step)
-        writer.add_scalar("val/max_error", worst, step)
+        # The checkpoint is still chosen on the epoch's own score, so which
+        # weights end up saved does not depend on --log-every. Only an epoch
+        # that does not end on a validated step has to be scored again.
+        if validated_at != step:
+            model.eval()
+            rmse, worst = evaluate(model, val_inputs, val_target)
+            model.train()
         improved = best.update(
             rmse,
             {

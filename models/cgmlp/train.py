@@ -119,6 +119,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "rebuilds the network with the same one",
     )
     parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument(
+        "--log-every",
+        type=int,
+        default=250,
+        help="validation cadence in steps; the checkpoint is still chosen once per epoch",
+    )
     parser.add_argument("--scalar-every", type=int, default=25, help="TensorBoard loss cadence")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
@@ -238,6 +244,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"[setup] {args.epochs} epochs x {args.steps_per_epoch} steps x {args.batch_size} rows")
 
     step = 0
+    validated_at = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         progress = tqdm(
@@ -277,13 +284,30 @@ def main(argv: list[str] | None = None) -> None:
                 writer.add_scalar("loss/train", value, step)
                 writer.add_scalar("lr", current_lr, step)
                 progress.set_postfix(loss=f"{value:.3e}", best=f"{best.best:.1f}K")
+
+            # Scoring on its own cadence rather than only at the epoch
+            # boundary is what puts a point at step 1: a curve drawn against
+            # iterations now starts where the run does instead of a whole
+            # epoch in. `evaluate` draws no random numbers and the network
+            # carries no dropout, so the batch stream -- and the weights it
+            # produces -- are bit for bit what they were without this block.
+            if step % args.log_every == 0 or step == 1:
+                model.eval()
+                rmse, worst = evaluate(model, val_inputs, val_target)
+                model.train()
+                validated_at = step
+                writer.add_scalar("val/rmse", rmse, step)
+                writer.add_scalar("val/max_error", worst, step)
         progress.close()
 
-        model.eval()
-        rmse, worst = evaluate(model, val_inputs, val_target)
+        # The checkpoint is still chosen on the epoch's own score, so which
+        # weights end up saved does not depend on --log-every. Only an epoch
+        # that does not end on a validated step has to be scored again.
+        if validated_at != step:
+            model.eval()
+            rmse, worst = evaluate(model, val_inputs, val_target)
+            model.train()
         gate_offset = float(model.gate_offset.detach())
-        writer.add_scalar("val/rmse", rmse, step)
-        writer.add_scalar("val/max_error", worst, step)
         writer.add_scalar("gate/offset", gate_offset, step)
         improved = best.update(
             rmse,
