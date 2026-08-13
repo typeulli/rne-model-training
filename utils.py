@@ -397,7 +397,12 @@ def checkpoint_stamp(path: Path) -> str:
     return time.strftime("%Y%m%d-%H%M%S", time.localtime(Path(path).stat().st_mtime))
 
 
-def resolve_figure_path(out: Path | None, *parts: str, stamp: str | None = None) -> Path:
+def resolve_figure_path(
+    out: Path | None,
+    *parts: str,
+    stamp: str | None = None,
+    group: Path | str | None = None,
+) -> Path:
     """``out`` if given, else an auto-named path under ``figures/``.
 
     A bare filename in ``out`` (no directory component) still lands under
@@ -406,13 +411,20 @@ def resolve_figure_path(out: Path | None, *parts: str, stamp: str | None = None)
     ``parts`` -- e.g. ``(model, f"P{power:g}", plane)`` -- are joined with
     ``_`` and suffixed with ``stamp`` (see :func:`checkpoint_stamp`; defaults
     to the current time) when ``out`` is omitted entirely.
+
+    ``group`` is a subdirectory of ``figures/`` -- ``eval/<model>`` for the
+    per-model evaluation figures -- that both the auto-named path and the bare
+    filename land in, so a caller whose figures all belong to one model keeps
+    them together without every invocation spelling the directory out. A path
+    with a directory in it still wins over it.
     """
+    root = DEFAULT_FIGURES_DIR if group is None else DEFAULT_FIGURES_DIR / group
     if out is None:
         stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
         name = "_".join(parts) + f"_{stamp}.png"
-        path = DEFAULT_FIGURES_DIR / name
+        path = root / name
     elif out.parent == Path("."):
-        path = DEFAULT_FIGURES_DIR / out
+        path = root / out
     else:
         path = out
     path.parent.mkdir(parents=True, exist_ok=True)

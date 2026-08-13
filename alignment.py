@@ -199,7 +199,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--out", type=Path, default=None,
-        help="output png; defaults to figures/<model>/<run>_align.png",
+        help="output png; defaults to figures/eval/<model>/<run>_align.png",
     )
     return parser.parse_args(argv)
 
@@ -219,7 +219,7 @@ def main(argv: list[str] | None = None) -> None:
     out = args.out
     if out is None:
         model = run.name.split("-")[0]
-        out = DEFAULT_FIGURES_DIR / model / f"{run.name}_align.png"
+        out = DEFAULT_FIGURES_DIR / "eval" / model / f"{run.name}_align.png"
     out.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(out, dpi=FIGURE_DPI)
     plt.close(figure)

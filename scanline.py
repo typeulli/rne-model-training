@@ -483,7 +483,8 @@ def parse_args() -> argparse.Namespace:
         "--out",
         type=Path,
         default=None,
-        help="save path; a bare filename or omitting this lands under figures/",
+        help="save path; a bare filename or omitting this lands under "
+        "figures/eval/<model>/",
     )
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
@@ -524,6 +525,7 @@ def main() -> None:
         "line",
         *(("pkcorrect",) if args.pkcorrect is not None else ()),
         stamp=checkpoint_stamp(args.checkpoint),
+        group=Path("eval") / args.model,
     )
     figure.savefig(out, dpi=140)
     print(f"[save] {out}")

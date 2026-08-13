@@ -60,7 +60,7 @@ from 1.00 to 0.35 across a single cell ahead of the beam where ``cjmlp``'s
 envelope is broad and slowly varying. Trained at 64x3 on the 175 W split it
 scores 1.734 K against ``cjmlp``'s 1.046 K, and its worst error is 303 K against
 30 K -- a one-cell spike sitting on top of an otherwise excellent fit. See
-``figures/cjjmlp/``.
+``figures/eval/cjjmlp/``.
 
 Examples::
 
