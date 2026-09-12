@@ -20,9 +20,10 @@ Four columns, one per gate, each read top to bottom:
 
 ``F + p``
     the divisor, on the heated surface. ``p`` defaults to the value each model
-    actually learned -- 0.787 for ``cgmlp``, 0.721 for ``cjmlp``, 0.663 for
-    ``cjjmlp`` -- not the 0.5 they start from, because the gate a trained model
-    divides by is the trained one.
+    actually learned on the seed-0 0.1 s run -- 1.126 for ``cgmlp``, 0.0004 for
+    ``cimlp`` -- not the 0.5 they start from, because the gate a trained model
+    divides by is the trained one. ``cjmlp``, ``cjjmlp`` and ``csmlp`` are pinned
+    at 0.1 instead; the table below says why.
 quotient, top surface
     ``(T - T_amb) / (F + p)`` on ``z = z_max``, the face the beam scans.
 quotient, track plane
@@ -82,6 +83,8 @@ from matplotlib.figure import Figure
 
 from dataset import MM, DATA_ROOT, Grid, find_grid
 from models.cgmlp.laser import LASER_Y, beam_centre_x, beam_gaussian
+from models.cemlp.laser import exponential_gate
+from models.cimlp.laser import radial_gate
 from models.cjmlp.laser import moving_source
 from models.cjjmlp.laser import moving_source as point_source
 from models.csmlp.laser import moving_source as spread_source
@@ -91,14 +94,28 @@ AMBIENT_TEMPERATURE = 298.0
 
 # The floor each column's divisor is built with.
 #
-# `cmlp` and `cgmlp` use what their `64x3-175W` checkpoints learned, so the gate a
-# trained model divides by is the one drawn. `cmlp` has no envelope, so its floor
-# is only an output scale -- the quotient is dT/p whatever it is -- and any
-# positive value draws the same shape.
+# `cmlp`, `cgmlp` and `cimlp` use what their seed-0 0.1 s checkpoints learned, so
+# the gate a trained model divides by is the one drawn. `cmlp` has no envelope, so
+# its floor is only an output scale -- the quotient is dT/p whatever it is -- and
+# any positive value draws the same shape.
+#
+# `cimlp`'s learned floor is 4e-4, near enough to zero to look alarming, and it is
+# safe only because its envelope never gets near it: `sigma / r` bottoms out at
+# 0.042 in the far corner of a 40 mm plate, so `F + p` stays above 0.042 everywhere
+# and the quotient has no pole. A Gaussian at the same floor would divide by zero
+# in the wake, which is why `cgmlp` learns 1.13 instead.
 #
 # `cjmlp` is pinned at 0.1 rather than its learned 0.681, so that it sits on the
 # same floor as the two below it. That makes three of the five columns comparable
 # at one floor and two not; the panel titles carry each column's number.
+#
+# `cemlp`'s envelope underflows to exactly zero ahead of the beam, the way
+# `cjjmlp`'s and `csmlp`'s do -- but unlike those two it has a checkpoint, and the
+# floor it learned is 1.231, the largest of the five. That is the same answer
+# `cgmlp` gives for the same reason: an envelope with nothing under it away from
+# the beam has to be lifted before the quotient is finite there, and the fit
+# lifts it. Read its divisor row against `cimlp`'s, whose gate is this one
+# without the exponential and whose floor came out at 4e-4.
 #
 # `cjjmlp` and `csmlp` are pinned at 0.1 instead: their checkpoints have been
 # removed pending a retrain at that floor, so there is no learned value to read.
@@ -109,7 +126,9 @@ AMBIENT_TEMPERATURE = 298.0
 # any given choice lands.
 LEARNED_OFFSET = {
     "cmlp": 1.0,          # arbitrary, see above
-    "cgmlp": 0.786957,    # cgmlp-64x3-175W-20260715-160327.pt
+    "cgmlp": 1.125951,    # cgmlp-64x3-175W-snap0.1-s0-20260814-111112.pt
+    "cimlp": 0.000441,    # cimlp-64x3-175W-snap0.1-s0-20260814-111509.pt
+    "cemlp": 1.231414,    # cemlp-64x3-175W-snap0.1-s0-20260814-145124.pt
     "cjmlp": 0.1,         # pinned, to match the p0.1 runs
     "cjjmlp": 0.1,        # pinned, awaiting a retrain at this floor
     "csmlp": 0.1,         # pinned, awaiting a retrain at this floor
@@ -122,6 +141,8 @@ PLOT_OFFSET: dict[str, float] = {}
 ENVELOPE = {
     "cmlp": None,
     "cgmlp": beam_gaussian,
+    "cimlp": radial_gate,
+    "cemlp": exponential_gate,
     "cjmlp": moving_source,
     "cjjmlp": point_source,
     "csmlp": spread_source,
@@ -130,6 +151,8 @@ ENVELOPE = {
 COLUMN_TITLE = {
     "cmlp": r"cmlp   no gate,  $F = p$",
     "cgmlp": r"cgmlp    $F = g + p$",
+    "cimlp": r"cimlp    $F = i + p$",
+    "cemlp": r"cemlp    $F = e + p$",
     "cjmlp": r"cjmlp    $F = j + p$",
     "cjjmlp": r"cjjmlp    $F = j' + p$",
     "csmlp": r"csmlp    $F = j_s + p$",
@@ -139,6 +162,8 @@ RAW_COLOUR = "#2a78d6"
 QUOTIENT_COLOUR = {
     "cmlp": "#2a78d6",
     "cgmlp": "#eb6834",
+    "cimlp": "#c0398a",
+    "cemlp": "#e87ba4",
     "cjmlp": "#1baf7a",
     "cjjmlp": "#4a3aa7",
     "csmlp": "#c98500",
@@ -327,7 +352,7 @@ def draw(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="quotient.py", description=__doc__.split("\n")[0])
-    parser.add_argument("--data-dir", type=Path, default=DATA_ROOT / "train_175W")
+    parser.add_argument("--data-dir", type=Path, default=DATA_ROOT / "train_175W_snap0.1")
     parser.add_argument("--power", type=float, default=175.0)
     parser.add_argument(
         "--time", type=float, default=1.6, help="which stored time step, in seconds"
@@ -336,7 +361,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--gate",
         nargs="+",
         choices=tuple(ENVELOPE),
-        default=["cmlp", "cgmlp", "cjmlp", "cjjmlp", "csmlp"],
+        # raw plus the three gates that are still fitted; `cjjmlp` and `csmlp`
+        # stay selectable by name but are off the default, as in `spectrum.py`.
+        default=["cmlp", "cgmlp", "cjmlp", "cimlp", "cemlp"],
     )
     parser.add_argument(
         "--gate-offset",

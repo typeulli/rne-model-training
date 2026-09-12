@@ -33,7 +33,13 @@ from matplotlib.patches import Rectangle
 from agent import BaseAgent, PeakCorrectedAgent, peak_corrected
 from dataset import MM, DEFAULT_DATA_DIR, Grid, find_grid
 from models import available_models, build_agent
-from utils import checkpoint_stamp, load_checkpoint, resolve_device, resolve_figure_path
+from utils import (
+    checkpoint_stamp,
+    checkpoint_tag,
+    load_checkpoint,
+    resolve_device,
+    resolve_figure_path,
+)
 
 
 def predict(agent: BaseAgent, coords: np.ndarray, power: float) -> np.ndarray:
@@ -250,9 +256,13 @@ def main() -> None:
 
     figure = draw(grid, agent, args.model, args.times, args.plane, args.track_y * MM)
 
+    # The run and not just the model: two checkpoints of one model differ only
+    # by their tag, and without it here their figures differ only by a timestamp
+    # -- which says when, never which corpus or which seed.
+    tag = checkpoint_tag(args.checkpoint, args.model)
     out = resolve_figure_path(
         args.out,
-        args.model,
+        f"{args.model}-{tag}" if tag else args.model,
         f"P{args.power:g}",
         args.plane,
         *(("pkcorrect",) if args.pkcorrect is not None else ()),

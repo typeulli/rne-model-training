@@ -21,15 +21,16 @@ where the field peaks, to within a fifth of a node (see
 the network changes with distance from the peak. ``d = 0`` is the peak; ``d < 0``
 is the wake behind the beam, ``d > 0`` the cold metal in front of it.
 
-``cmlp``, ``cgmlp`` and ``cjmlp`` are the same ``4 -> 64 -> 64 -> 64 -> 1`` stack
-on ``(t, z, y, x)``, and differ only in what happens to the head's output:
+``cmlp``, ``cgmlp``, ``cjmlp`` and ``cimlp`` are the same ``4 -> 64 -> 64 -> 64 -> 1``
+stack on ``(t, z, y, x)``, and differ only in what happens to the head's output:
 
 ``cmlp``    ``T_hat = T_amb + dT * net(...)`` -- nothing.
 ``cgmlp``   ``T_hat = T_amb + dT * (net(...) * G + b)``, ``G = g + p``, ``g`` a Gaussian on the beam.
 ``cjmlp``   the same with ``G = j + p``, ``j`` Rosenthal's moving-source field.
+``cimlp``   the same with ``G = i + p``, ``i`` a soft-cored ``sigma / r`` on the beam.
 
 So the gate is drawn as a stage of the graph rather than left implicit: it is the
-one place the three models are not the same network, and it is also the stage that
+one place the four models are not the same network, and it is also the stage that
 moves the most between the peak and 8 mm off it.
 
 **Two scales, and why the default is per-layer.** The first layer's edges are the
@@ -74,7 +75,7 @@ Examples::
 
     python flowview.py
     python flowview.py --models cmlp cgmlp cjmlp --distances 0 -1.7 1.7 -8
-    python flowview.py --models cjmlp --pick snap0.1 --normalize global --top 200
+    python flowview.py --models cjmlp --pick base --normalize global --top 200
 """
 
 from __future__ import annotations
@@ -143,6 +144,10 @@ MODEL_COLOURS = {
     "cmlp": "#2a78d6",
     "cgmlp": "#eb6834",
     "cjmlp": "#1baf7a",
+    "cimlp": "#c0398a",
+    # The light member of `cimlp`'s magenta: `cemlp` is that gate times one
+    # factor, so the pair shares a hue and separates by lightness.
+    "cemlp": "#e87ba4",
 }
 FALLBACK_COLOURS = ("#eda100", "#e87ba4", "#4a3aa7", "#e34948")
 
@@ -238,7 +243,7 @@ def gate_of(model: nn.Module, inputs: Tensor) -> Tensor | None:
         from models.cgmlp.laser import beam_gaussian
 
         base = beam_gaussian(coords, model.gaussian_exponent_scale)
-    elif hasattr(model, "diffusivity"):
+    elif hasattr(model, "thickness"):
         from models.cjmlp.laser import moving_source
 
         base = moving_source(
@@ -248,6 +253,20 @@ def gate_of(model: nn.Module, inputs: Tensor) -> Tensor | None:
             thickness=model.thickness,
             images=model.images,
         )
+    elif hasattr(model, "diffusivity"):
+        # `cemlp`: a diffusivity but no plate, because its envelope is the bare
+        # `n = 0` term and carries no image sources. Keyed on `thickness` above
+        # rather than on `diffusivity`, which both families have.
+        from models.cemlp.laser import exponential_gate
+
+        base = exponential_gate(coords, model.soft_core, model.diffusivity)
+    elif hasattr(model, "soft_core"):
+        # After the two branches above, not before them: `cjmlp` and `cemlp`
+        # carry a `soft_core` too, and there it is the regulariser of a
+        # moving-source field rather than the whole shape of the envelope.
+        from models.cimlp.laser import radial_gate
+
+        base = radial_gate(coords, model.soft_core)
     else:
         return None
     return base + model.gate_offset
@@ -1041,14 +1060,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        default=["cmlp", "cgmlp", "cjmlp"],
+        default=["cmlp", "cgmlp", "cjmlp", "cimlp"],
         help="models to draw; each needs a checkpoint under checkpoints/<model>/",
     )
     parser.add_argument(
         "--pick",
-        default="base",
-        help="checkpoint tag: `base` for the untagged 64x3-175W run, else a "
-        "substring of the stem (snap0.1, ceded, ex1, ...)",
+        default="snap0.1-s0",
+        help="checkpoint tag: a substring of the stem (snap0.1-s0, snap0.1, "
+        "ceded, ex1, ...), or `base` for the untagged 64x3-175W run. The default "
+        "is the seed-0 run on the 0.1 s corpus, which every model drawn here is "
+        "fitted at",
     )
     parser.add_argument(
         "--distances",

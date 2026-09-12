@@ -23,6 +23,19 @@ of it, or a glob. The hparams subdirectory each run carries is not read -- only
 the event file in the run directory itself -- so ``hparam/val_rmse`` never turns
 up among the tags and never collides with ``val/rmse``.
 
+Numbers that were never logged at all go in as ``@LABEL#VALUES``, which draws
+what is typed after the ``#`` and reads no run::
+
+    python tfgraph.py "@baseline#1.2,0.9,0.7" "@ours#1.1,0.6,0.4"
+    python tfgraph.py "@ours#0:1.2 10:0.9 20:0.7"
+
+Bare values land on x = 0, 1, 2, ...; ``X:Y`` pairs place themselves, and one
+spec has to pick one form or the other. The label is what the legend shows and
+may be left out (``@#1.2,0.9,0.7``). An inline series carries no clock, so it
+keeps the x it was given whatever ``--xaxis`` says, and it shares the axes with
+any ``TAG#RUN`` spec beside it -- which is the point: a logged curve and a
+number read off a paper end up on one frame.
+
 ``--run`` supplies a default for specs written without a ``#``, so a handful of
 tags from one run needs the run named once::
 
@@ -45,12 +58,13 @@ import fnmatch
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.colors import is_color_like
 from matplotlib.figure import Figure
-from matplotlib.ticker import MaxNLocator, MultipleLocator
+from matplotlib.ticker import FuncFormatter, MaxNLocator, MultipleLocator
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from utils import DEFAULT_LOG_DIR, resolve_figure_path
@@ -91,10 +105,15 @@ class Series:
     step: np.ndarray
     value: np.ndarray
     wall_time: np.ndarray
+    inline: bool = False
 
     def x(self, axis: str) -> np.ndarray:
-        """The x array for ``--xaxis``: the logged step, or wall-clock time."""
-        if axis == "step":
+        """The x array for ``--xaxis``: the logged step, or wall-clock time.
+
+        An inline series has no clock behind it, only the x it was typed with,
+        so it keeps that x rather than reporting a wall time of zero.
+        """
+        if self.inline or axis == "step":
             return self.step
         if axis == "relative":
             return (self.wall_time - self.wall_time[0]) / 60.0
@@ -164,10 +183,55 @@ def expand_tag(pattern: str, tags: list[str], run: str) -> list[str]:
     return matched
 
 
+def parse_inline(spec: str, ordinal: int) -> Series:
+    """One ``@LABEL#VALUES`` spec: numbers typed at the prompt, as a curve.
+
+    The values are one shell word split on commas or spaces, so ``1.2,0.9,0.7``
+    and ``"1.2 0.9 0.7"`` are the same three points. A token is either a bare
+    ``Y``, which lands at x = 0, 1, 2, ..., or an ``X:Y`` pair that places
+    itself; a spec has to pick one form, since half-placed points would leave
+    the rest to be guessed at. Order is kept as typed -- nothing is sorted
+    behind your back.
+    """
+    label, separator, values = spec[1:].partition("#")
+    tokens = _split_tokens(values) if separator else []
+    if not tokens:
+        raise SystemExit(
+            "%r gives no values: write @LABEL#Y,Y,Y or @LABEL#\"X:Y X:Y\"" % spec
+        )
+
+    placed = [":" in token for token in tokens]
+    if any(placed) and not all(placed):
+        raise SystemExit(
+            "%r mixes bare values with X:Y pairs; give every point an x, or none"
+            % spec
+        )
+
+    try:
+        if all(placed):
+            pairs = [token.split(":", 1) for token in tokens]
+            x = np.array([float(left) for left, _ in pairs])
+            y = np.array([float(right) for _, right in pairs])
+        else:
+            y = np.array([float(token) for token in tokens])
+            x = np.arange(len(y), dtype=float)
+    except ValueError as error:
+        raise SystemExit("%r: %s" % (spec, error))
+
+    return Series(tag=label or "data-%d" % ordinal, run="inline",
+                  step=x, value=y, wall_time=x, inline=True)
+
+
 def load(specs: list[str], runs_dir: Path, default_run: str | None) -> list[Series]:
-    """Turn ``TAG#RUN`` specs into curves, in the order they were given."""
+    """Turn ``TAG#RUN`` and ``@LABEL#VALUES`` specs into curves, in the order given."""
     series: list[Series] = []
+    inline_count = 0
     for spec in specs:
+        if spec.startswith("@"):
+            inline_count += 1
+            series.append(parse_inline(spec, inline_count))
+            continue
+
         tag_part, separator, run_part = spec.partition("#")
         if not separator:
             if default_run is None:
@@ -218,7 +282,7 @@ def clip_to(series: Series, xaxis: str, bounds: tuple) -> Series:
             "%s#%s has no points in the requested x range" % (series.tag, series.run)
         )
     return Series(series.tag, series.run, series.step[keep], series.value[keep],
-                  series.wall_time[keep])
+                  series.wall_time[keep], series.inline)
 
 
 def _rolling(value: np.ndarray, window: int, kind: str) -> np.ndarray:
@@ -262,6 +326,65 @@ def _exponential(value: np.ndarray, weight: float, debias: bool) -> np.ndarray:
     return smoothed
 
 
+def fill_window(args, length: int) -> int:
+    """The width, in samples, the ``--fill-area`` bands take their quantiles over.
+
+    ``--fill-window 0`` asks for a width to be chosen. A rolling ``--smooth``
+    already names one, and matching it is what makes the band mean "the spread
+    the smoother averaged away". The exponential filters name no window at all,
+    so there the width comes from the series: a hundredth of it, which puts
+    ~100 bins across the axis, floored at 9 so a short run still has something
+    to take a quantile of.
+    """
+    if args.fill_window > 0:
+        window = args.fill_window
+    elif args.smooth_kind not in ("ema", "tensorboard") and args.smooth > 1:
+        window = args.smooth
+    else:
+        window = max(9, length // 100)
+    # Centred, so an odd width keeps the band aligned with the curve it wraps.
+    return window + 1 - window % 2
+
+
+def rolling_quantiles(
+    value: np.ndarray, window: int, quantiles: Sequence[float]
+) -> np.ndarray:
+    """``[len(quantiles), len(value)]`` of centred rolling quantiles.
+
+    The window shrinks at the two edges rather than being padded, exactly as
+    :func:`_rolling` handles them, so the band ends where the data ends instead
+    of running flat off the side.
+
+    ``quantiles`` are fractions in [0, 1]. They are computed together because
+    ``np.quantile`` sorts the window once for all of them, and a band needs at
+    least four of them.
+    """
+    half = window // 2
+    return np.array([
+        np.quantile(value[max(0, i - half): i + half + 1], quantiles)
+        for i in range(len(value))
+    ]).T
+
+
+def band_edges(coverages: Sequence[float]) -> list[tuple[float, float]]:
+    """``--fill-quantiles`` as ``(lower, upper)`` fractions, widest band first.
+
+    A coverage of 80 is the central 80% of the window, so the band runs from the
+    10th to the 90th percentile and the tails outside it are simply not drawn.
+    That is the whole point of the option: the raw underlay it replaces draws
+    every last outlier, and on a plate of five series those tails overlap into
+    an even grey that hides the curves it was meant to qualify.
+
+    Sorted widest first so the pale outer band is painted before the darker
+    inner one lands on top of it.
+    """
+    edges = []
+    for coverage in sorted(coverages, reverse=True):
+        margin = (1.0 - coverage / 100.0) / 2.0
+        edges.append((margin, 1.0 - margin))
+    return edges
+
+
 def smooth(value: np.ndarray, kind: str, window: int, weight: float) -> np.ndarray:
     """Dispatch to the filter ``--smooth-kind`` names, or return the raw series."""
     if kind in ("ema", "tensorboard"):
@@ -295,6 +418,10 @@ def label_for(series: Series, template: str | None, many_runs: bool, many_tags: 
             group=series.tag.split("/")[0],
             model=series.run.split("-")[0],
         )
+    if series.inline:
+        # There is no run to name and no tag to disambiguate: the label it was
+        # typed with is the whole of what identifies it.
+        return series.tag
     if many_runs and many_tags:
         return "%s - %s" % (series.tag, series.run)
     if many_runs:
@@ -340,7 +467,23 @@ def draw(series: list[Series], args: argparse.Namespace) -> Figure:
 
         x, y = item.x(args.xaxis), item.value
         smoothed = smooth(y, args.smooth_kind, args.smooth, args.smooth_weight)
-        if smoothing_active(args) and not args.no_raw:
+        if args.fill_area:
+            # The spread the smoother averaged away, as nested bands rather than
+            # as the raw line: same information, minus the tails that turn a
+            # multi-series plate grey. Widest band first, so the darker inner
+            # one lands on top of the paler outer one.
+            edges = band_edges(args.fill_quantiles)
+            flat = [q for pair in edges for q in pair]
+            levels = rolling_quantiles(y, fill_window(args, len(y)), flat)
+            for band, _ in enumerate(edges):
+                lower, upper = levels[2 * band], levels[2 * band + 1]
+                target.fill_between(
+                    x, lower, upper, color=colour, linewidth=0.0,
+                    # The inner bands are drawn over the outer ones, so their
+                    # alphas compound; each one is asked for the same increment.
+                    alpha=args.fill_alpha,
+                )
+        elif smoothing_active(args) and not args.no_raw:
             # Raw underneath at low opacity, so smoothing never hides a spike.
             target.plot(x, y, "-", color=colour, linewidth=args.raw_linewidth,
                         alpha=args.raw_alpha)
@@ -413,6 +556,21 @@ def _apply_axis(axis, xscale, yscale, xrange_, yrange_) -> None:
         axis.set_ylim(bottom=yrange_[0], top=yrange_[1])
 
 
+def _si_tick(value, _position=None) -> str:
+    """40000 -> "40k", so an iteration axis reads at a glance.
+
+    Only whole thousands and millions are folded; anything smaller is left as
+    it was written, and a remainder keeps one decimal (1500 -> "1.5k") rather
+    than rounding two ticks onto the same label.
+    """
+    for scale, suffix in ((1e6, "M"), (1e3, "k")):
+        if abs(value) >= scale:
+            scaled = value / scale
+            text = "%.0f" % scaled if abs(scaled - round(scaled)) < 1e-9 else "%.1f" % scaled
+            return text + suffix
+    return "%g" % value
+
+
 def _apply_ticks(axes, args, x: bool = True) -> None:
     """How many tick numbers there are, how far apart, and how they are drawn.
 
@@ -434,6 +592,9 @@ def _apply_ticks(axes, args, x: bool = True) -> None:
                 target.set_major_locator(MultipleLocator(step))
         elif count is not None:
             target.set_major_locator(MaxNLocator(count))
+
+    if x and args.xtick_si:
+        axes.xaxis.set_major_formatter(FuncFormatter(_si_tick))
 
     keywords = {name: value for name, value in (
         ("labelsize", args.tick_labelsize), ("pad", args.tick_pad),
@@ -625,13 +786,24 @@ def _warn_ignored(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
             "--smooth-weight sets an exponential carry-over, and --smooth-kind %s "
             "is a rolling window -- its width is --smooth" % args.smooth_kind
         )
-    if not smoothing_active(args):
+    if not smoothing_active(args) and not args.fill_area:
         stale = listed(("raw_alpha", "raw_linewidth", "no_raw"))
         if stale:
             notes.append(
                 "%s only affects the faint raw line drawn beneath a smoothed "
                 "curve, and nothing is being smoothed" % stale
             )
+    if args.fill_area:
+        stale = listed(("raw_alpha", "raw_linewidth", "no_raw"))
+        if stale:
+            notes.append(
+                "%s sizes the raw line, and --fill-area draws the bands in its "
+                "place" % stale
+            )
+    else:
+        stale = listed(("fill_quantiles", "fill_window", "fill_alpha"))
+        if stale:
+            notes.append("%s needs --fill-area" % stale)
 
     if not args.right:
         stale = listed(("right_ylabel", "right_yrange", "right_yscale"))
@@ -646,6 +818,12 @@ def _warn_ignored(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         notes.append("--legend-columnspacing is the gap between legend columns, "
                      "and there is one column; --legend-ncol sets how many")
 
+    if given("xaxis") and any(spec.startswith("@") for spec in args.spec):
+        notes.append(
+            "--xaxis %s reads a clock the events carry, and an inline @ series "
+            "carries none -- it keeps the x it was given" % args.xaxis
+        )
+
     if args.title == "" and given("title_pad"):
         notes.append("--title-pad positions a title, and --title is empty")
 
@@ -657,13 +835,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="tfgraph.py",
         description=__doc__.split("\n")[0],
-        epilog="TAG#RUN, e.g. loss#pimlp-20260731-125632 or val/rmse#cpimlp-64x3-175W-tanh",
+        epilog="TAG#RUN, e.g. loss#pimlp-20260731-125632 or val/rmse#cpimlp-64x3-175W-tanh; "
+               "or @LABEL#VALUES, e.g. \"@ours#1.2,0.9,0.7\" or \"@ours#0:1.2 10:0.9\"",
     )
 
     data = parser.add_argument_group("data")
     data.add_argument("spec", nargs="*", metavar="TAG#RUN",
                       help="scalar to draw; TAG is an exact tag, a group name "
-                           "(loss -> every loss/*), or a glob (align/cos_*)")
+                           "(loss -> every loss/*), or a glob (align/cos_*). "
+                           "@LABEL#1.2,0.9,0.7 draws numbers typed here instead, "
+                           "and @LABEL#\"0:1.2 10:0.9\" places them on an x of "
+                           "their own")
     data.add_argument("--run", default=None,
                       help="run used by any spec written without #RUN")
     data.add_argument("--runs-dir", type=Path, default=DEFAULT_LOG_DIR,
@@ -718,6 +900,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                                 "de-biased form its own UI draws")
     smoothing.add_argument("--no-raw", action="store_true",
                            help="drop the faint unsmoothed line drawn underneath")
+    smoothing.add_argument("--fill-area", action="store_true",
+                           help="show the spread the smoother removed as shaded bands "
+                                "around the curve instead of as the raw line. The raw "
+                                "line draws every outlier, and on a plate of several "
+                                "series those tails overlap into an even grey; a band "
+                                "cut at a quantile does not")
+    smoothing.add_argument("--fill-quantiles", type=float, nargs="+", default=[50.0, 80.0],
+                           metavar="PCT",
+                           help="central coverage of each --fill-area band, in percent. "
+                                "80 runs from the 10th to the 90th percentile of the "
+                                "window and drops the two 10%% tails. Give as many as "
+                                "there are bands (default: the central 50%% and 80%%)")
+    smoothing.add_argument("--fill-window", type=int, default=0, metavar="N",
+                           help="samples each --fill-area quantile is taken over; "
+                                "0 matches a rolling --smooth, else a hundredth of "
+                                "the series")
+    smoothing.add_argument("--fill-alpha", type=float, default=0.15, metavar="A",
+                           help="opacity of one --fill-area band; nested bands "
+                                "compound, so the innermost is the most opaque")
     smoothing.add_argument("--raw-alpha", type=float, default=0.16)
     smoothing.add_argument("--raw-linewidth", type=float, default=0.7, metavar="POINTS",
                            help="thickness of that faint raw line")
@@ -809,6 +1010,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ticks.add_argument("-ytick-step", "--ytick-step", type=float, default=None,
                        metavar="S",
                        help="one y tick every S data units (linear axes only)")
+    ticks.add_argument("--xtick-si", action="store_true",
+                       help="abbreviate the x tick numbers with SI suffixes "
+                            "(10000 -> 10k)")
     ticks.add_argument("--xticks", type=int, default=None, metavar="N",
                        help="at most N x ticks, spacing chosen for you")
     ticks.add_argument("--yticks", type=int, default=None, metavar="N",
@@ -828,7 +1032,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     output = parser.add_argument_group("output")
     output.add_argument("--out", type=Path, default=None,
                         help="save path; a bare filename or omitting this lands "
-                             "under figures/tfgraph/")
+                             "under figures/result/")
     output.add_argument("--show", action="store_true", help="open the figure too")
     output.add_argument("--no-save", action="store_true",
                         help="draw without writing a file")
@@ -842,6 +1046,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.colors = [colour for group in args.colors for colour in group]
     if not 0.0 <= args.smooth_weight < 1.0:
         parser.error("--smooth-weight must be in [0, 1); got %g" % args.smooth_weight)
+    for coverage in args.fill_quantiles:
+        if not 0.0 < coverage <= 100.0:
+            parser.error("--fill-quantiles are central coverages in percent, so each "
+                         "must be in (0, 100]; got %g" % coverage)
     if args.spines is not None and len(args.spines) not in (1, 4):
         parser.error("--spines takes one width for all four sides, or four in the "
                      "order left right top bottom; got %d" % len(args.spines))
@@ -884,7 +1092,7 @@ def main(argv: list[str] | None = None) -> None:
     figure = draw(series, args)
 
     if not args.no_save:
-        out = resolve_figure_path(args.out, "tfgraph", _slug(series), group="tfgraph")
+        out = resolve_figure_path(args.out, "tfgraph", _slug(series), group="result")
         # No `bbox_inches="tight"`: it crops to the ink and would hand back a
         # png of some other size than the one asked for.
         figure.savefig(out, dpi=FIGURE_DPI)

@@ -64,6 +64,7 @@ Examples::
 
     python scripts/quotient_fit.py
     python scripts/quotient_fit.py --pick base --epochs 10
+    python scripts/quotient_fit.py --pick snap0.1-s1
     python scripts/quotient_fit.py --floor 0.1 --tag p0.1
     python scripts/quotient_fit.py --activations silu relu tanh
 """
@@ -98,6 +99,7 @@ from torch import Tensor, nn
 
 from dataset import SimulationDataset
 from models.cgmlp.laser import beam_gaussian
+from models.cimlp.laser import radial_gate
 from models.cjmlp.laser import moving_source
 from utils import load_checkpoint, resolve_device
 
@@ -117,15 +119,17 @@ from flowview import AXIS, INK, MUTED, SURFACE
 
 from control_losses import corpus_dir_of, pick_checkpoint
 
-# The three targets, in the order the ablation reads: no prior, a Gaussian on the
-# beam, the field that beam actually makes. `model` is the checkpoint the gate and
-# its floor are read from; `cmlp` has no gate to read.
-TARGETS = ("cmlp", "cgmlp", "cjmlp")
+# The four targets, in the order the ablation reads: no prior, a Gaussian on the
+# beam, the field that beam actually makes, and a soft-cored 1/r on the beam.
+# `model` is the checkpoint the gate and its floor are read from; `cmlp` has no
+# gate to read.
+TARGETS = ("cmlp", "cgmlp", "cjmlp", "cimlp")
 
 ENVELOPE: dict[str, Callable[..., Tensor] | None] = {
     "cmlp": None,
     "cgmlp": beam_gaussian,
     "cjmlp": moving_source,
+    "cimlp": radial_gate,
 }
 
 # Keyword arguments each envelope takes beyond `coords`, and the buffer of the
@@ -140,6 +144,7 @@ ENVELOPE_BUFFERS: dict[str, dict[str, str]] = {
         "soft_core": "soft_core",
         "thickness": "thickness",
     },
+    "cimlp": {"soft_core": "soft_core"},
 }
 
 ACTIVATIONS: dict[str, type[nn.Module]] = {
@@ -623,9 +628,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pick",
-        default="snap0.1",
+        default="snap0.1-s0",
         help="which checkpoints the gates and their floors are read from; the same "
-        "tag `control_losses.py` takes",
+        "tag `control_losses.py` takes. The default is the seed-0 run on the 0.1 s "
+        "corpus, so every target is read from a run fitted the same way",
     )
     parser.add_argument(
         "--width",

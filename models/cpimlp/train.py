@@ -52,6 +52,7 @@ from utils import (
     alignment_group,
     build_optimizer,
     count_parameters,
+    field_alignment,
     gradient_alignment,
     load_checkpoint,
     make_run_name,
@@ -68,7 +69,9 @@ from .loss import (
     LossWeights,
     PINNLoss,
     ResidualScales,
+    data_field_gradient,
     peak_laser_flux,
+    pde_field_gradient,
 )
 from .model import ControlPhysicsMLP
 
@@ -193,6 +196,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "curvature the update needs and which one opposes it. Only meaningful at "
         "a small --align-every",
     )
+    parser.add_argument(
+        "--field-every",
+        type=int,
+        default=0,
+        metavar="N",
+        help="every N iterations, take the variational derivative of the data and "
+        "conduction terms with respect to the TEMPERATURE FIELD itself -- not the "
+        "parameters -- and log their cosine, sizes and concentration under "
+        "`field/`; 0 disables it. Where --align-every reports geometry the network "
+        "induces, this reports geometry the physics has on its own: whether the two "
+        "terms want T pushed the same way at the same point. Costs a fourth-order "
+        "derivative of the network when it fires (see loss.pde_field_gradient), so "
+        "it wants a much larger N than --align-every does",
+    )
+    parser.add_argument(
+        "--field-batch",
+        type=int,
+        default=2048,
+        metavar="N",
+        help="labelled probe points --field-every is measured on. Separate from "
+        "--batch-data because the fourth-order graph is what sets the ceiling here, "
+        "not the loss; lower it if the measurement runs out of memory",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--double", action="store_true", help="run in float64")
@@ -236,6 +262,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.align_curvature and args.align_every <= 0:
         parser.error("--align-curvature requires --align-every")
+    if args.field_every > 0 and args.field_batch <= 0:
+        parser.error("--field-batch must be positive")
     return args
 
 
@@ -292,6 +320,22 @@ def main(argv: list[str] | None = None) -> None:
     # Carried across measurements so each one can be compared with the last; see
     # utils._secant_metrics. None keeps the probe first-order only.
     probe_state = {} if (probe_batches is not None and args.align_curvature) else None
+    # The same observer discipline for --field-every, on a third generator so that
+    # neither training's stream nor the align probe's depends on whether this is
+    # on. Only the labelled batch is drawn: the data term's variational derivative
+    # needs a target to subtract, and needing one is also what pins both densities
+    # to a single shared set of points -- which is the whole precondition for the
+    # inner product between them meaning anything. See utils.field_alignment.
+    field_probe = None
+    if args.field_every > 0:
+        field_sampler = CPiMLPDataset(
+            train_split,
+            torch.Generator(device=device).manual_seed(args.seed + 2),
+            physics_power=physics_power,
+            domain=domain,
+            gaussian_exponent_scale=args.gaussian_exponent_scale,
+        )
+        field_probe = field_sampler.data(args.field_batch)
 
     model, architecture = build_model(
         domain,
@@ -415,6 +459,67 @@ def main(argv: list[str] | None = None) -> None:
                     + ("" if pair is None else f" | cos_y(data,pde)={pair:+.3f}")
                     + f" | |s|={alignment.get('snorm', 0.0):.2e}"
                 )
+
+        # Measured before the step for the same reason, and reported separately
+        # from `align/` because it is a different question: not "where do the
+        # terms want the parameters", but "where do they want the field".
+        if field_probe is not None and (
+            iteration % args.field_every == 0 or iteration == 1
+        ):
+            with torch.no_grad():
+                predicted = model(field_probe.coords)
+            field_gradients = {
+                "data": data_field_gradient(
+                    predicted, field_probe.temperature, scales.temperature
+                ),
+                "pde": pde_field_gradient(
+                    model, field_probe.coords, PROPERTIES, scales.pde
+                ),
+            }
+            field = field_alignment(field_gradients, weights)
+            for name, value in field.items():
+                writer.add_scalar(f"field/{name}", value, iteration)
+            # The scalars say how concentrated each density is; the histograms show
+            # what it is concentrated into. Both are logged, the second on a log
+            # magnitude, because a density spanning six decades is a flat bar at
+            # zero with an invisible tail when it is binned linearly -- and the
+            # tail is the entire question being asked of the PDE term.
+            for term, vector in field_gradients.items():
+                writer.add_histogram(f"field/g_{term}", vector, iteration)
+                magnitude = vector.abs()
+                nonzero = magnitude[magnitude > 0]
+                if nonzero.numel():
+                    writer.add_histogram(
+                        f"field/log10_abs_g_{term}", nonzero.log10(), iteration
+                    )
+            cosines = " ".join(
+                f"{key.removeprefix('cos_')}={field[key]:+.3f}"
+                for key in ("cos_data_pde",)
+                if key in field
+            )
+            norms = " ".join(
+                f"{term}={field[f'rms_{term}']:.2e}"
+                for term in ("data", "pde")
+                if f"rms_{term}" in field
+            )
+            ratio = field.get("norm_ratio_pde_data")
+            progress.write(
+                f"[field {iteration:6d}] cos {cosines} | rms {norms}"
+                + ("" if ratio is None else f" | w rms pde/data={ratio:.3e}")
+            )
+            # The peakiness check. `part` near 1 means the density is spread over
+            # the probe points; near 0 means a handful of them are the whole
+            # measurement, and the cosine above is then about those points rather
+            # than about the field.
+            peaks = " | ".join(
+                f"{term} max/rms={field[f'peak_ratio_{term}']:.1f} "
+                f"part={field[f'participation_{term}']:.4f} "
+                f"top1%={field[f'top1pct_{term}']:.3f}"
+                for term in ("data", "pde")
+                if f"peak_ratio_{term}" in field
+            )
+            if peaks:
+                progress.write(f"[peak  {iteration:6d}] {peaks}")
 
         batches = fixed_batches or sampler.batches(
             args.batch_data, args.batch_physics, args.batch_boundary

@@ -331,6 +331,139 @@ def gradient_alignment(
 
 
 # ---------------------------------------------------------------------------
+# Field-space diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _concentration(vector: torch.Tensor) -> dict[str, float]:
+    """How much of ``vector``'s L2 mass sits on how few of its entries.
+
+    A variational derivative can have a perfectly reasonable norm and still be
+    useless as a descent direction, if essentially all of it is one spike: the
+    field then gets pushed hard at a handful of points and nowhere else, and the
+    cosine against another term is decided by whatever those few points happen to
+    be doing. The conduction residual's is the one to watch -- it is a fourth
+    derivative of the network, and fourth derivatives concentrate -- so these
+    three numbers say whether the alignment reported beside them is a statement
+    about the field or about a spike.
+
+    All three are invariant to rescaling, so the weights and the residual scales
+    cannot move them:
+
+    ``peak_ratio``
+        ``max|g| / rms(g)``. ``1`` when every entry has the same magnitude,
+        ``sqrt(N)`` when one entry holds everything.
+    ``participation``
+        ``(sum g^2)^2 / (N * sum g^4)``, the participation ratio from localisation
+        theory -- read it as *the fraction of points genuinely carrying the
+        gradient*. ``1`` for a flat vector, ``1/N`` for a single spike.
+    ``top1pct``
+        The share of ``sum g^2`` held by the largest 1% of entries by magnitude.
+        ``0.01`` for a flat vector, ``1`` for a spike confined to that 1%.
+
+    Accumulated in float64: ``sum g^4`` on a residual carrying the PDE's units
+    overflows float32 long before the batch is exhausted.
+    """
+    values = vector.detach().reshape(-1).double()
+    count = values.numel()
+    squared = values.pow(2)
+    total = float(squared.sum())
+    if count == 0 or total <= 0.0 or not math.isfinite(total):
+        return {}
+
+    fourth = float(squared.pow(2).sum())
+    metrics = {
+        "peak_ratio": float(values.abs().max()) / math.sqrt(total / count),
+        "participation": total**2 / (count * fourth) if fourth > 0.0 else 1.0,
+    }
+    largest = max(1, count // 100)
+    metrics["top1pct"] = float(squared.topk(largest).values.sum()) / total
+    return metrics
+
+
+def field_alignment(
+    gradients: dict[str, torch.Tensor],
+    weights: Any,
+) -> dict[str, float]:
+    """How the loss terms pull on the TEMPERATURE FIELD, rather than on the parameters.
+
+    :func:`gradient_alignment` asks whether two terms want the same step in
+    parameter space. That answer belongs partly to the network: the same two
+    physical objectives, expressed through a different architecture, produce a
+    different cosine, because the parameterisation is what turns a wanted change
+    in the field into a direction in weight space. This asks the question the
+    network is not party to --
+
+        at the same point of the domain, do the terms want the temperature pushed
+        the same way?
+
+    -- by comparing their variational derivatives ``delta L / delta T``. Those are
+    functions on the domain, sampled here at one shared set of probe points, so
+    the inner product is the Monte-Carlo estimate of ``<delta L_a / delta T,
+    delta L_b / delta T>`` in L2 and the cosine is the honest angle between two
+    functions.
+
+    ``gradients`` maps a term name to its ``[batch, 1]`` (or ``[batch]``) density
+    **at those shared points**, all in the same density convention -- see
+    :func:`models.cpimlp.loss.data_field_gradient` and
+    :func:`~models.cpimlp.loss.pde_field_gradient`, which produce them. It is the
+    caller's job to guarantee the shared support, and that is a real constraint
+    rather than a formality: the boundary and initial-condition terms live on
+    faces and on one time slice, sets of measure zero in the volume the data and
+    conduction terms fill, and no amount of sampling makes their densities
+    comparable with these. Only terms that genuinely share a support belong in one
+    call.
+
+    ``weights`` is the run's ``LossWeights``, read by attribute for each term.
+
+    Three families come out, mirroring :func:`gradient_alignment` where the
+    meaning carries over:
+
+    ``cos_<a>_<b>`` / ``dot_<a>_<b>``
+        The pairwise geometry, unweighted. Negative is the interesting case: the
+        two terms want the field moved in opposite directions.
+    ``rms_<t>`` / ``rms_weighted_<t>``
+        The root-mean-square size of each density, before and after its weight --
+        in the units the term's residual is measured in, per Kelvin of field
+        change. ``norm_ratio_<b>_<a>`` is the weighted ratio.
+    ``peak_ratio_<t>`` / ``participation_<t>`` / ``top1pct_<t>``
+        :func:`_concentration`: whether the density is spread over the domain or
+        piled onto a few points.
+
+    Unlike :func:`gradient_alignment` this takes no backward pass and touches no
+    ``.grad`` -- the densities arrive already computed, and their cost was paid
+    where they were built.
+    """
+    flat = {
+        term: vector.detach().reshape(-1)
+        for term, vector in gradients.items()
+        if vector is not None and vector.numel() > 0
+    }
+
+    metrics: dict[str, float] = {}
+    for term, vector in flat.items():
+        magnitude = float(vector.norm()) / math.sqrt(vector.numel())
+        metrics[f"rms_{term}"] = magnitude
+        metrics[f"rms_weighted_{term}"] = abs(float(getattr(weights, term))) * magnitude
+        for name, value in _concentration(vector).items():
+            metrics[f"{name}_{term}"] = value
+
+    for first, second in itertools.combinations(flat, 2):
+        a, b = flat[first], flat[second]
+        metrics[f"dot_{first}_{second}"] = float(torch.dot(a, b))
+        scale = float(a.norm()) * float(b.norm())
+        if scale > 0.0:
+            metrics[f"cos_{first}_{second}"] = float(torch.dot(a, b)) / scale
+        weighted = abs(float(getattr(weights, first))) * metrics[f"rms_{first}"]
+        if weighted > 0.0:
+            metrics[f"norm_ratio_{second}_{first}"] = (
+                abs(float(getattr(weights, second))) * metrics[f"rms_{second}"] / weighted
+            )
+
+    return metrics
+
+
+# ---------------------------------------------------------------------------
 # Run naming
 # ---------------------------------------------------------------------------
 
@@ -395,6 +528,34 @@ def checkpoint_stamp(path: Path) -> str:
     if match:
         return match.group(0)
     return time.strftime("%Y%m%d-%H%M%S", time.localtime(Path(path).stat().st_mtime))
+
+
+def checkpoint_tag(path: Path, model: str | None = None) -> str:
+    """The ``--tag`` folded into a checkpoint's name, or ``""`` if it has none.
+
+    :func:`make_run_name` builds ``<model>[-<tag>]-<stamp>``, so the tag is what
+    is left of the stem once the timestamp and the leading model name are taken
+    off either end: ``cmlp-64x3-175W-snap0.1-s0-20260814-110951`` gives
+    ``64x3-175W-snap0.1-s0``.
+
+    That string is the only place a run's identity beyond its model is written
+    down. The corpus it was fitted to and the seed it was given are both in
+    there, and in nothing else the checkpoint carries -- the payload has
+    ``architecture``, ``step`` and ``val_rmse`` and no record of either. So a
+    figure that needs to say which of a model's runs it came from has to read it
+    back out from here, and a figure that does not is a figure whose filename
+    cannot distinguish two runs of the same model on different corpora.
+    """
+    stem = Path(path).stem
+    match = _RUN_TIMESTAMP.search(stem)
+    if match:
+        stem = stem[: match.start()].rstrip("-")
+    if model:
+        if stem == model:
+            return ""
+        if stem.startswith(f"{model}-"):
+            stem = stem[len(model) + 1 :]
+    return stem
 
 
 def resolve_figure_path(

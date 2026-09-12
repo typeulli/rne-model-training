@@ -224,6 +224,116 @@ def pde_loss(
     return _mean_squared(residual, scale)
 
 
+# ---------------------------------------------------------------------------
+# Variational derivatives: how each term wants the TEMPERATURE FIELD to change
+# ---------------------------------------------------------------------------
+#
+# `utils.gradient_alignment` differentiates the loss terms with respect to the
+# PARAMETERS. That answer is about the network: change the architecture and the
+# same two physical objectives can be made to agree or disagree, because the
+# geometry it reports is the geometry the parameterisation induces. The question
+# underneath it is the one these two functions answer instead --
+#
+#     independently of any network, do the data term and the conduction residual
+#     want the temperature field itself pushed the same way at the same point?
+#
+# -- and the answer is a function on the domain rather than a vector in parameter
+# space. Writing each loss as a functional L[T] of the field and taking its first
+# variation, delta L = <delta L / delta T, delta T>, gives it directly.
+
+
+def data_field_gradient(
+    predicted: Tensor, measured: Tensor, scale: float = 1.0
+) -> Tensor:
+    """``delta L_D / delta T`` at the sampled points: ``2 * (T_hat - T) / s_T^2``.
+
+    The easy half. ``L_D`` is a plain sum of squares of the field's own values, so
+    no integration by parts is needed and the variation is the residual itself --
+    the data term wants the field pushed down where the prediction is too hot and
+    up where it is too cold, by an amount proportional to the error, and it says
+    nothing at all about points it has no label for.
+
+    Returned as a density with respect to the *normalised* empirical measure --
+    the ``1 / N`` of the mean is left out, matching :func:`pde_field_gradient`, so
+    that the two are densities against the same measure and their inner product is
+    the Monte-Carlo estimate of ``(1/|Omega|) * integral of g_D * g_P``.
+    """
+    return 2.0 * (predicted - measured) / scale**2
+
+
+def pde_field_gradient(
+    model: ControlPhysicsMLP,
+    coords: Tensor,
+    properties: ThermalProperties,
+    scale: float = 1.0,
+) -> Tensor:
+    """``delta L_cond / delta T`` at ``coords``, through the adjoint of the heat operator.
+
+    The hard half, and the reason this is not simply another residual. Write the
+    conduction operator as ``Lop T = rho*c_p*dT/dt - k*laplacian(T)``, so that the
+    residual is ``r = Lop T`` and the loss is ``L_cond = <r, r> / s^2``. Perturbing
+    the field by ``dT`` perturbs the residual by ``Lop dT``, hence
+
+        ``delta L_cond = (2 / s^2) * <r, Lop dT> = (2 / s^2) * <Lop* r, dT>``
+
+    where ``Lop*`` is the formal adjoint, obtained by moving each derivative off
+    ``dT`` and onto ``r``. Time differentiation is antisymmetric under integration
+    by parts and the Laplacian is symmetric, so one sign flips and the other does
+    not::
+
+        Lop  v = + rho*c_p * dv/dt - k * laplacian(v)
+        Lop* v = - rho*c_p * dv/dt - k * laplacian(v)
+
+    and the variational derivative is ``(2 / s^2) * Lop* r``. This is the standard
+    calculus-of-variations manoeuvre, and it is what makes the comparison with
+    :func:`data_field_gradient` possible at all: without it the PDE term's pull on
+    the field is a distribution -- derivatives of delta functions sitting on the
+    collocation points -- and has no pointwise values to correlate with anything.
+
+    Two things are being asserted by using the continuum adjoint on what is really
+    a finite sum. First, that the sum over collocation points is a Monte-Carlo
+    estimate of an integral over the interior, which is exactly how
+    :func:`pde_loss` is meant to be read. Second, that the boundary terms thrown
+    off by the integration by parts are somebody else's business: they are
+    supported on the faces, they are what the Neumann conditions are already
+    about, and the density returned here is the interior Euler-Lagrange density --
+    the honest answer to "how does the conduction residual want the field to
+    change *at this interior point*".
+
+    Note what this costs. ``r`` already holds second derivatives of ``T``, and
+    ``Lop* r`` differentiates it twice more, so this is a **fourth-order**
+    derivative of the network: ``d4T/dx4``, ``d4T/dx2dy2`` and the rest.
+    Eight autograd passes over the batch, and a graph four levels deep -- which is
+    why the caller subsamples rather than reusing a full training batch.
+
+    ``coords`` is ``[batch, 4]`` in ``(x, y, z, t)``; the result is ``[batch, 1]``,
+    detached, in the same density convention as :func:`data_field_gradient`.
+    """
+    coords = _with_grad(coords)
+    derivatives = model.derivatives(coords, second_order=True)
+    residual = (
+        properties.density * properties.specific_heat * derivatives.T_t
+        - properties.conductivity * derivatives.laplacian
+    )
+
+    ones = torch.ones_like(residual)
+    gradient = torch.autograd.grad(residual, coords, grad_outputs=ones, create_graph=True)[0]
+    residual_t = gradient[:, 3:4]
+
+    residual_laplacian = torch.zeros_like(residual)
+    for axis in range(3):
+        row = torch.autograd.grad(
+            gradient[:, axis : axis + 1], coords, grad_outputs=ones, retain_graph=True
+        )[0]
+        residual_laplacian = residual_laplacian + row[:, axis : axis + 1]
+
+    adjoint = (
+        -properties.density * properties.specific_heat * residual_t
+        - properties.conductivity * residual_laplacian
+    )
+    return ((2.0 / scale**2) * adjoint).detach()
+
+
 def bottom_bc_loss(
     predicted: Tensor, properties: ThermalProperties, scale: float = 1.0
 ) -> Tensor:

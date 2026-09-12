@@ -24,6 +24,18 @@ term *is* the whole training objective; for ``cpimlp`` it is its ``data``
 component, divided by the same constant, so the column means one thing across
 all four. ``rmse`` and ``max`` are that same residual in Kelvin, unscaled.
 
+``max`` is reported three times over: once over the whole split, and once over
+each cut in :data:`TIME_CUTS`, the rows with ``t >= 0.2 s`` and ``t >= 0.5 s``.
+The worst error a control makes is almost always in the first tenths of a
+second, where the beam has just switched on and the field is steepest, and a
+single peak there hides whatever the model does over the remaining seconds --
+which is the part a surrogate is usually asked about. The cuts are windows on
+the same residual, not a different metric.
+
+The whole table is printed once per entry of :data:`ITER_PICKS`, so a model's
+row appears at every iteration budget its checkpoints cover. ``--pick`` still
+selects a single one and prints exactly the one table it always did.
+
 **The two gate scalars.** ``cgmlp`` and ``cjmlp`` add exactly two learnable
 scalars to the dense stack, and they are what the gate is steered by::
 
@@ -54,19 +66,27 @@ normally has to be set:
 
 ``175W``, ``snap0.1``  which corpus, ``data/train_175W[_snap0.1]``, else ``data/train``
 ``ex1``, ``ex2``       ``--exclude``, the leading time steps dropped before the split
-``--seed``, ``--val-fraction``  not in the name; the training defaults are assumed
+``--seed``           the ``-s<N>`` tag; ``--seed`` must be set to match it
+``--val-fraction``   not in the name; the training default is assumed
 
-``--pick`` defaults to ``snap0.1``, the 0.1 s snapshot corpus: the solver writes
+``--pick`` defaults to ``snap0.1-s0``, the seed-0 run on the 0.1 s snapshot
+corpus: the solver writes
 eight snapshots 0.4 s apart over the shipped run, which is a coarse clock to fit
 a moving source on, and the 0.1 s export is the same scan sampled four times as
 often. It is the harder and the more informative corpus -- ``data/train_175W``
 holds 1.3 M rows against its 5.1 M, and a model that only has to be right every
 0.4 s can carry the beam between snapshots. ``--pick base`` gives the 0.4 s runs.
 
-**One width for all four rows.** ``--pick`` is a substring and the newest match
+The ``-s0`` half of the default names the seed. All five rows are fitted at
+``--seed 0`` on that corpus, so the table differs by the model and by nothing
+else; ``--pick snap0.1`` alone would take the newest match per model, which is
+whichever seed happened to be trained last. ``--pick snap0.1-s1`` and its
+siblings read the other seed repeats.
+
+**One width for all five rows.** ``--pick`` is a substring and the newest match
 wins, which is not enough on its own: ``cpimlp`` is the one control fitted at two
 hidden-layer widths, and its ``256x4`` snapshot run is the more recent of them,
-so a bare ``snap0.1`` puts a 199 k-parameter network in a table whose other three
+so a bare ``snap0.1`` puts a 199 k-parameter network in a table whose other four
 rows hold 8.7 k. The rows would then differ by two things, and this table exists
 to attribute a difference to one. ``--width``, defaulting to ``64x3``, is applied
 on top of ``--pick`` for that reason; pass ``--width 256x4`` to read the other
@@ -90,11 +110,78 @@ from the same seed, and the 10 % of rows that lands in the validation half moves
 On this corpus that is worth about ±0.03 K of RMSE, which is the size of some of
 the differences this table is read for -- hence the mark.
 
+**The figures.** ``--graph`` draws the table rather than only printing it, into
+``figures/result/`` beside the plates ``tfgraph.py`` writes there. Eight of them,
+every one over every row of the validation split -- none is sampled. Six are of a
+single budget -- ``--scatter-iter``, 120k by default, the longest the sweep runs
+-- and answer "which model, and wrong in what way".
+
+Four are bars, one plate per metric because a third of a kelvin and ninety-five
+of them share no axis, and within a plate one panel per time window -- the whole
+split and the two the last of :data:`TIME_CUTS` cuts it into:
+
+``bar_rmse.png``          the RMSE in kelvin, over the whole split, the opening
+                          transient, and what is left once it has passed
+``bar_max.png``           the worst case in kelvin, over the whole split and past
+                          the transient. It has no transient panel of its own:
+                          the windows partition the split, so whenever the worst
+                          error is in the transient -- which here it always is --
+                          that panel would be a copy of the whole-split one
+``bar_rmse_relative.png`` the first plate as a ratio of ``cmlp``'s numbers, in
+``bar_max_relative.png``  percent, so the baseline is 100 % and a model with half
+                          its error is 200 %. Divided that way round so that a
+                          smaller error is a longer bar. They answer how much the
+                          prior bought where the two above answer how large the
+                          error is, and neither substitutes for the other -- a
+                          ratio is blind to the size of what it divides
+
+Every panel of one plate shares its x scale, the windows of a metric being one
+measurement over different rows; a bar in one has to mean the same length as an
+equal bar in another, or the plate would read as though a window cost nothing.
+The other two single-budget plates:
+
+``scatter_metrics.png``   one point per model, its worst case against its RMSE,
+                          in the same three windows. The same numbers as the bar
+                          plates, read against *each other* -- a model can be
+                          typically right and occasionally very wrong, and that
+                          is a position here rather than a height there. All
+                          three panels share both scales, so a model holds its
+                          place across them and the distance it moves is what the
+                          window cost it
+``time_error.png``        the RMSE and the worst case per time step, which says
+                          *when*. The beam switches on at ``t = 0`` into a field
+                          briefly steeper than anything after it, and this is the
+                          plate the windows of the others are read off; the cuts
+                          are drawn as rules
+
+The last two are curves over the budgets walked, one line per model:
+``iter_rmse.png`` and ``iter_max.png``, which answer "and for how long is it
+still worth training". They need at least two budgets, so ``--pick``, which
+names a single table, draws only the six above.
+
+**What is deliberately not drawn.** Four plates this used to write are gone, each
+because another one already carries what it said. A parity plate, ``T_hat``
+against ``T``, is a straight diagonal for all five models at any budget past 40k
+-- a kelvin of error against a field spanning more than a thousand is not a
+visible distance. The residual plate that replaced it, ``T_hat - T`` against
+``T``, was drawn from a few thousand sampled rows, which is enough for the bulk
+of a distribution and never enough for its tail; ``time_error.png`` says where
+the error is over every row, and against the axis the tail actually lives on. A
+``loss`` curve is the RMSE curve twice over and nothing else: ``loss`` is
+``rmse**2 / dT**2`` by construction, on a ``dT`` every row of the table shares,
+so the two orderings are the same ordering. And the worst case over the two time
+cuts, drawn against the budget, is three near-parallel copies of
+``iter_max.png``; the cut that matters is in the third bar panel and the right
+panel of the metrics plate, at the budget it is quoted at. All of it remains in
+the printed table and in ``--json``, which is where a number belongs when it does
+not earn a figure.
+
 Prints to stdout; ``--json`` also writes the whole table to a file.
 
 Examples::
 
     python scripts/control_losses.py
+    python scripts/control_losses.py --graph
     python scripts/control_losses.py --pick base
     python scripts/control_losses.py --models cpimlp --width 256x4
     python scripts/control_losses.py --models cgmlp cjmlp --repeats 32
@@ -119,7 +206,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import matplotlib.pyplot as plt
 import torch
+from matplotlib.ticker import FuncFormatter
 from torch import nn
 
 from dataset import DATA_ROOT, Domain, SimulationDataset
@@ -130,6 +219,7 @@ from models.cpkmlp.dataset import NODE_TOLERANCE
 from models.cpkmlp.laser import BeamPath
 from utils import (
     DEFAULT_CHECKPOINT_DIR,
+    DEFAULT_FIGURES_DIR,
     count_parameters,
     load_checkpoint,
     resolve_device,
@@ -140,7 +230,7 @@ from utils import (
 # same weights.
 from flowview import resolve_checkpoint
 
-DEFAULT_MODELS = ("cmlp", "cpimlp", "cgmlp", "cjmlp")
+DEFAULT_MODELS = ("cmlp", "cpimlp", "cgmlp", "cjmlp", "cimlp")
 
 # Models whose objective is a sum of residuals rather than one MSE, and which
 # therefore get the per-term table. Keyed by name rather than by what the
@@ -159,6 +249,7 @@ WEIGHTED_TERMS = ("data", "pde", "bc", "ic")
 GATE_KINDS = {
     "cgmlp": "Gaussian on the beam",
     "cjmlp": "moving-source field",
+    "cimlp": "soft-cored 1/r on the beam",
 }
 
 # How far the recomputed validation RMSE may sit from the one the run recorded
@@ -166,6 +257,28 @@ GATE_KINDS = {
 # digit either value is printed to, so this only has to be tight enough to catch
 # a different permutation -- which moves the RMSE by a percent or two.
 SPLIT_TOLERANCE = 1e-3
+
+# The iteration budgets the sweep walks, and the checkpoint tag each is stored
+# under. 40k is the odd one out: those runs predate the `iterNNk` tag and carry
+# none, so the bare `-s0` is what names them -- and it is a tag no other budget
+# matches, because every other one spells its count out in front of the `-s0`.
+ITER_PICKS = {
+    "40k": "snap0.1-s0",
+    "80k": "snap0.1-iter80k-s0",
+    "120k": "snap0.1-iter120k-s0",
+}
+
+# Besides the whole split, the times the worst case is measured over again [s].
+# Each cut names two windows, ``t < cut`` and ``t >= cut``, which between them
+# hold every row exactly once.
+TIME_CUTS = (0.2, 0.5)
+
+# Where `--graph` writes, and which budget its scatter plates are drawn from.
+# `figures/result/` is the directory `tfgraph.py` puts its own plates in, so the
+# curves this draws from the checkpoints and the ones that draws from the event
+# files land side by side.
+DEFAULT_GRAPH_DIR = DEFAULT_FIGURES_DIR / "result"
+SCATTER_ITER = "120k"
 
 
 # A run name carries the two data-side flags it was trained with, and
@@ -305,8 +418,29 @@ def split_of(
 
 
 @torch.no_grad()
-def scored(agent, split: SimulationDataset, scale: float, chunk: int) -> dict:
+def scored(
+    agent,
+    split: SimulationDataset,
+    scale: float,
+    chunk: int,
+    cuts: Sequence[float] = TIME_CUTS,
+    by_step: bool = False,
+) -> dict:
     """``loss``, ``rmse`` and ``max`` of ``T_hat - T`` over every row of ``split``.
+
+    ``max_after`` and ``rmse_after`` carry that worst case and that RMSE again over
+    the rows with ``t >= cut`` for each of ``cuts``, and ``max_before`` and
+    ``rmse_before`` over the rows with ``t < cut`` -- the opening transient
+    itself, which is what the late window is the complement of. All four are taken
+    on the same chunks: a cut is a mask on the time column already loaded, not a
+    second pass over the split. Each window carries both its numbers because a
+    window is a population, and its typical error and its worst error are only
+    comparable when measured over the same one.
+
+    The early bound is strict and the late one is not, so the two windows of one
+    cut hold every row of the split exactly once: ``rows_before + rows_after ==
+    rows``, and ``max`` is the larger of ``max_before`` and ``max_after``. Which
+    of the two it equals is the whole finding the cuts exist to report.
 
     The rows go in through the agent's ``predict_at``, the ``(x, y, z, t, P)``
     contract every model in the project answers, so the four are evaluated by one
@@ -318,23 +452,94 @@ def scored(agent, split: SimulationDataset, scale: float, chunk: int) -> dict:
     exactly what :class:`~models.cmlp.loss.ScaledMSELoss` returns for the split
     taken whole -- accumulated chunk by chunk so a nine-million-row split never
     has to be held as predictions all at once.
+
+    ``by_step`` additionally accumulates the RMSE and the worst case per time
+    step, returned under ``by_step``. It changes none of the numbers above and is
+    skipped for every call that does not draw the figure that reads it.
     """
     squared_error = 0.0
     worst = 0.0
+    worst_after = {cut: 0.0 for cut in cuts}
+    squared_after = {cut: 0.0 for cut in cuts}
+    rows_after = {cut: 0 for cut in cuts}
+    worst_before = {cut: 0.0 for cut in cuts}
+    squared_before = {cut: 0.0 for cut in cuts}
+    rows_before = {cut: 0 for cut in cuts}
+    if by_step:
+        # The corpus is snapshots at a fixed interval, so the time column takes a
+        # few dozen distinct values and each is a bin; there is nothing to choose
+        # a bin width for.
+        steps = torch.unique(split.coords[:, 3])
+        empty = torch.zeros(steps.numel(), dtype=split.temperature.dtype,
+                            device=split.coords.device)
+        step_squared, step_worst = empty.clone(), empty.clone()
+        step_rows = torch.zeros(steps.numel(), dtype=torch.long,
+                                device=split.coords.device)
     for start in range(0, len(split), chunk):
         stop = start + chunk
         block = torch.cat((split.coords[start:stop], split.power[start:stop]), dim=-1)
-        error = agent.predict_at(block) - split.temperature[start:stop]
+        truth = split.temperature[start:stop]
+        prediction = agent.predict_at(block)
+        error = prediction - truth
         squared_error += float(error.pow(2).sum())
-        worst = max(worst, float(error.abs().max()))
+        magnitude = error.abs()
+        worst = max(worst, float(magnitude.max()))
+        time = split.coords[start:stop, 3]
+        for cut in cuts:
+            late = magnitude[time >= cut]
+            if late.numel():
+                worst_after[cut] = max(worst_after[cut], float(late.max()))
+                squared_after[cut] += float(late.pow(2).sum())
+                rows_after[cut] += late.numel()
+            early = magnitude[time < cut]
+            if early.numel():
+                worst_before[cut] = max(worst_before[cut], float(early.max()))
+                squared_before[cut] += float(early.pow(2).sum())
+                rows_before[cut] += early.numel()
+        if by_step:
+            # Every row of the chunk, into the bin its own time step owns.
+            # `steps` holds the values themselves, so a row lands on an exact
+            # match rather than somewhere inside an interval.
+            bins = torch.bucketize(time, steps)
+            flat = error.flatten()
+            step_squared.scatter_add_(0, bins, flat.pow(2))
+            step_rows.scatter_add_(0, bins, torch.ones_like(bins))
+            # The bins start at zero and |error| is never below it, so the
+            # running maximum needs no sentinel to start from.
+            step_worst.scatter_reduce_(0, bins, flat.abs(), reduce="amax")
 
     count = len(split)
-    return {
+    result = {
         "rows": count,
         "loss": squared_error / (count * scale**2),
         "rmse": math.sqrt(squared_error / count),
         "max": worst,
+        "max_after": {f"{cut:g}": worst_after[cut] for cut in cuts},
+        "rmse_after": {
+            f"{cut:g}": math.sqrt(squared_after[cut] / rows_after[cut])
+            if rows_after[cut]
+            else 0.0
+            for cut in cuts
+        },
+        "rows_after": {f"{cut:g}": rows_after[cut] for cut in cuts},
+        "max_before": {f"{cut:g}": worst_before[cut] for cut in cuts},
+        "rmse_before": {
+            f"{cut:g}": math.sqrt(squared_before[cut] / rows_before[cut])
+            if rows_before[cut]
+            else 0.0
+            for cut in cuts
+        },
+        "rows_before": {f"{cut:g}": rows_before[cut] for cut in cuts},
     }
+    if by_step:
+        result["by_step"] = {
+            "time": steps.cpu().numpy(),
+            # `clamp` guards a step that no row landed in, which `torch.unique`
+            # cannot produce but a hand-built grid could.
+            "rmse": (step_squared / step_rows.clamp(min=1)).sqrt().cpu().numpy(),
+            "max": step_worst.cpu().numpy(),
+        }
+    return result
 
 
 def gate_scalars(model: nn.Module) -> dict | None:
@@ -429,30 +634,45 @@ def reproduced(record: dict) -> bool:
 
 def report_splits(results: dict) -> None:
     """The objective, the RMSE and the worst case, on both halves of the corpus."""
-    print()
-    print(f"{'':<10}{'':>9}{'train split':^36}  {'validation split':^36}")
-    print(
-        f"{'model':<10}{'params':>9}"
-        f"{'loss':>14}{'rmse [K]':>11}{'max [K]':>11}  "
-        f"{'loss':>14}{'rmse [K]':>11}{'max [K]':>11}"
-        f"{'ckpt val':>11}"
+    cut_keys = [f"{cut:g}" for cut in TIME_CUTS]
+    columns = f"{'loss':>13}{'rmse [K]':>10}{'max [K]':>10}" + "".join(
+        f"{'max>=' + key:>10}" for key in cut_keys
     )
-    print("-" * 115)
+    span = len(columns)
+    print()
+    print(f"{'':<10}{'':>8}{'train split':^{span}}  {'validation split':^{span}}")
+    print(f"{'model':<10}{'params':>8}{columns}  {columns}{'ckpt val':>10}")
+    print("-" * (10 + 8 + 2 * span + 2 + 10))
     unreproduced = []
     for name, record in results.items():
         train, validation = record["train"], record["validation"]
         if not record["split_reproduced"]:
             unreproduced.append(name)
+        cells = "".join(
+            f"{half['loss']:>13.4e}{half['rmse']:>10.3f}{half['max']:>10.3f}"
+            + "".join(f"{half['max_after'][key]:>10.3f}" for key in cut_keys)
+            + gap
+            for half, gap in ((train, "  "), (validation, ""))
+        )
         print(
-            f"{name:<10}{record['params']:>9}"
-            f"{train['loss']:>14.4e}{train['rmse']:>11.3f}{train['max']:>11.3f}  "
-            f"{validation['loss']:>14.4e}{validation['rmse']:>11.3f}"
-            f"{validation['max']:>11.3f}{record['checkpoint_val_rmse']:>11.3f}"
+            f"{name:<10}{record['params']:>8}{cells}"
+            f"{record['checkpoint_val_rmse']:>10.3f}"
             f"{'  *' if not record['split_reproduced'] else ''}"
         )
     print(
         "\nloss = mean(((T_hat - T) / dT)^2), the scaled MSE, with dT the "
         "checkpoint's temperature_scale"
+    )
+    labels = " / ".join("max>=" + key for key in cut_keys)
+    print(
+        f"{labels} = the same worst case over the rows with "
+        + " s, ".join("t >= " + key for key in cut_keys)
+        + " s only, which is what is"
+    )
+    print(
+        " " * (len(labels) + 3)
+        + "left once the opening transient the whole-split max is almost always "
+        "taken from has passed"
     )
     print(
         "ckpt val = the validation RMSE the run recorded when it wrote this "
@@ -461,11 +681,12 @@ def report_splits(results: dict) -> None:
     )
     if unreproduced:
         print(
-            f"\n* {', '.join(unreproduced)}: the two disagree, so the seed-42 split "
-            "is not the one this run\n  was scored on -- old enough to predate the "
-            "installed PyTorch, most likely, whose CUDA\n  `randperm` permutes "
-            "differently. The row is these weights on a split, not on their split;"
-            "\n  on this corpus that is worth about 0.03 K of RMSE either way."
+            f"\n* {', '.join(unreproduced)}: the two disagree, so the split this "
+            "table used is not\n  the one that run was scored on. Either --seed "
+            "does not match the run -- the `-s0` checkpoints want 0, the untagged"
+            " ones 42 -- or the\n  run predates the installed PyTorch, whose CUDA "
+            "`randperm` permutes differently. The row is these weights on a\n  split, "
+            "not on their split; on this corpus that is worth about 0.03 K of RMSE."
         )
 
 
@@ -526,6 +747,505 @@ def report_pinn(name: str, pinn: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Figures
+# ---------------------------------------------------------------------------
+
+# The design `tfgraph.py` draws its loss plates with, restated rather than
+# imported: importing that module pulls the whole `tensorboard` package in with
+# it to read event files, which a table computed from checkpoints has no use for.
+# Every number below is one of its flags, so a figure from here and a figure from
+# there sit on the same page without looking like the work of two tools.
+FIGURE_DPI = 140
+FIGURE_SIZE = (800.0, 600.0)
+FONT_SIZE = 9.5
+LEGEND_FONT_SIZE = 8.5
+LINEWIDTH = 0.8
+MARKER_SIZE = 3.5
+TITLE_PAD = 4.0
+LEGEND_BORDERPAD = 0.8
+# Frame thickness per side. The two sides a value is read against are drawn and
+# the other two are taken away, rather than boxing the data in on four.
+SPINES = {"left": 0.8, "right": 0.0, "top": 0.0, "bottom": 0.8}
+GRID_COLOUR = "#9a9993"
+GRID_ALPHA = 0.22
+GRID_LINEWIDTH = 0.4
+RULE_LINEWIDTH = 0.9
+INK_SECONDARY = "#52514e"
+
+# One canvas for the plates with a single set of axes, and a wider, shorter one
+# for the bar plate, which is three sets side by side.
+# A bar plate is as wide as its panel count asks for, plus one column at the
+# left for the model names. Three panels come to the 1120 the plates were drawn
+# at when there was only one of them.
+BAR_NAMES_WIDTH = 160.0
+BAR_PANEL_WIDTH = 320.0
+BAR_FIGURE_HEIGHT = 420.0
+TIME_FIGURE_SIZE = (980.0, 420.0)
+METRICS_FIGURE_SIZE = (1360.0, 460.0)
+
+# The last of the time cuts, as the key the record files it under. The plates
+# quote one cut rather than both: the two are the same statement about the same
+# transient, and the later one is the one past it.
+LATE_CUT = f"{TIME_CUTS[-1]:g}"
+
+# One bar plate per metric -- `(slug, name, number format, windows)` -- and one
+# panel per window within it, read off the `validation` half of a record. Each
+# plate is drawn twice, in kelvin as `bar_<slug>.png` and as a ratio of the
+# baseline's in `bar_<slug>_relative.png`, off this one definition so that the
+# two cannot come to be about different numbers.
+#
+# A metric and a unit per plate rather than per panel is what lets every panel of
+# one plate share an x scale: the windows of a metric are the same measurement
+# over different rows, and a bar in one has to mean the same length as an equal
+# bar in another or the plate would read as though a window cost nothing. The
+# RMSE and the worst case cannot share that way -- a third of a kelvin against
+# ninety-five of them would flatten to nothing -- which is why they are two
+# plates and not two panels.
+#
+# The worst case has no early-window panel. Its bar would be a copy of the
+# whole-split bar beside it: the windows partition the split, so whenever the
+# worst error is in the transient -- which, on this corpus, it is for every model
+# at every budget -- `max_before` *is* `max`. It earns a panel on the metrics
+# plate, where the RMSE it is drawn against does differ, and none here. The RMSE
+# has one, because an RMSE is an average over its window and the transient is a
+# twentieth of the run.
+BAR_PLATES = (
+    ("rmse", "RMSE", "%.3f", (
+        ("whole split", lambda half: half["rmse"]),
+        (f"t < {LATE_CUT} s", lambda half: half["rmse_before"][LATE_CUT]),
+        (f"t >= {LATE_CUT} s", lambda half: half["rmse_after"][LATE_CUT]),
+    )),
+    ("max", "Max Error", "%.1f", (
+        ("whole split", lambda half: half["max"]),
+        (f"t >= {LATE_CUT} s", lambda half: half["max_after"][LATE_CUT]),
+    )),
+)
+
+# The model the relative plate divides by -- the dense stack with no prior on it
+# at all, which is the floor the rest of the ablation is an argument about. A
+# `--models` without it falls back to whichever model is drawn first.
+BASELINE_MODEL = "cmlp"
+
+# One hue and one plain-English name per control, in the ablation's own order.
+# The names say what each model *is* -- `cjmlp` gates on the analytic
+# travelling-source field, `cimlp` on a soft-cored `1/r` -- because a reader of
+# the figure has no reason to know the stems this repo files them under.
+GRAPH_COLOURS = {
+    "cmlp": "#895BAF",
+    "cpimlp": "#F1B45D",
+    "cgmlp": "#BA1550",
+    "cjmlp": "#6B8D44",
+    "cimlp": "#2E7C9E",
+}
+GRAPH_LABELS = {
+    "cmlp": "mlp",
+    "cpimlp": "pinn",
+    "cgmlp": "gaussian-gated",
+    "cjmlp": "rosenthal-gated",
+    "cimlp": "radial-gated",
+}
+# For a `--models` naming something outside the family above; a figure with an
+# uncoloured curve on it is worse than one with an unplanned colour.
+FALLBACK_COLOURS = ("#c98500", "#e87ba4", "#4a3aa7", "#1baf7a")
+
+# `40k` -> 40000, and the `120k` of the default `--scatter-iter`. A budget label
+# need not be a count at all -- `--iters` takes a tag it does not know as a budget
+# of its own -- so this is a match rather than an assumption.
+ITER_LABEL = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*")
+ITER_SUFFIXES = {"": 1, "k": 1_000, "m": 1_000_000}
+
+
+def iterations_of(label: str) -> int | None:
+    """The iteration count a budget label stands for, or ``None`` if it is not one."""
+    match = ITER_LABEL.fullmatch(label)
+    if not match:
+        return None
+    return int(float(match.group(1)) * ITER_SUFFIXES[match.group(2).lower()])
+
+
+def _si_tick(value, _position=None) -> str:
+    """40000 -> "40k", so an iteration axis reads at a glance.
+
+    ``tfgraph.py --xtick-si``, to the digit: only whole thousands and millions
+    are folded, and a remainder keeps one decimal rather than rounding two ticks
+    onto the same label.
+    """
+    for scale, suffix in ((1e6, "M"), (1e3, "k")):
+        if abs(value) >= scale:
+            scaled = value / scale
+            whole = abs(scaled - round(scaled)) < 1e-9
+            return ("%.0f" if whole else "%.1f") % scaled + suffix
+    return "%g" % value
+
+
+def styles_of(models: Sequence[str]) -> dict[str, tuple[str, str]]:
+    """``model -> (colour, legend label)``, in the order the models were given."""
+    spare = list(FALLBACK_COLOURS)
+    styles = {}
+    for name in models:
+        colour = GRAPH_COLOURS.get(name)
+        if colour is None:
+            colour = spare.pop(0) if spare else INK_SECONDARY
+        styles[name] = (colour, GRAPH_LABELS.get(name, name))
+    return styles
+
+
+def _dress(axis, grid: str = "both") -> None:
+    """The frame and grid every plate here shares.
+
+    ``grid`` is the axis the lines run off, matplotlib's own spelling: ``"x"``
+    draws the vertical ones alone, which is what a horizontal bar wants -- a line
+    through each bar along its own length measures nothing.
+    """
+    for side, thickness in SPINES.items():
+        spine = axis.spines[side]
+        # 0 takes the side away rather than drawing a zero-width line, which some
+        # backends still put on the page as a hairline.
+        spine.set_visible(thickness > 0.0)
+        spine.set_linewidth(thickness)
+    axis.grid(True, axis=grid, which="both", linewidth=GRID_LINEWIDTH,
+              alpha=GRID_ALPHA, color=GRID_COLOUR)
+    axis.set_axisbelow(True)
+
+
+def _frame():
+    """An empty canvas of :data:`FIGURE_SIZE` pixels, framed and gridded."""
+    plt.rcParams.update({"font.size": FONT_SIZE})
+    width, height = (value / FIGURE_DPI for value in FIGURE_SIZE)
+    figure, axis = plt.subplots(figsize=(width, height))
+    _dress(axis)
+    return figure, axis
+
+
+def _panels(count: int, size, grid: str = "both"):
+    """``count`` sets of axes side by side on one canvas of ``size`` pixels."""
+    plt.rcParams.update({"font.size": FONT_SIZE})
+    width, height = (value / FIGURE_DPI for value in size)
+    figure, axes = plt.subplots(1, count, figsize=(width, height))
+    for axis in axes:
+        _dress(axis, grid=grid)
+    return figure, axes
+
+
+def _finish(figure, axis, title: str, path: Path, handles: list | None = None) -> Path:
+    """Legend, title, layout and write -- in the order ``tfgraph.draw`` does them."""
+    if handles is None:
+        handles, labels = axis.get_legend_handles_labels()
+    else:
+        labels = [handle.get_label() for handle in handles]
+    if handles:
+        axis.legend(handles, labels, loc="best", fontsize=LEGEND_FONT_SIZE,
+                    framealpha=0.9, borderpad=LEGEND_BORDERPAD)
+
+    # Set before the layout pass, which is what makes it reserve the room, and
+    # moved into place after it.
+    suptitle = figure.suptitle(title, fontsize=FONT_SIZE + 1.5) if title else None
+    figure.tight_layout()
+    if suptitle is not None:
+        # `suptitle` pins itself near the top of the canvas whatever the layout
+        # does, so the gap it leaves is whatever is left over. Re-anchoring it to
+        # the top of the axes afterwards is what makes TITLE_PAD mean something.
+        top = max(axes.get_position().y1 for axes in figure.axes)
+        suptitle.set_verticalalignment("bottom")
+        suptitle.set_y(top + TITLE_PAD / 72.0 / figure.get_figheight())
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # No `bbox_inches="tight"`: it crops to the ink and would hand back a png of
+    # some other size than FIGURE_SIZE.
+    figure.savefig(path, dpi=FIGURE_DPI)
+    plt.close(figure)
+    print(f"[graph] {path}")
+    return path
+
+
+def _bars_on(axis, drawn: Sequence[str], styles: dict, values: Sequence[float],
+             digits: str) -> None:
+    """One panel of horizontal bars, each labelled with its own number."""
+    slots = range(len(drawn))
+    axis.barh(list(slots), list(values), height=0.62, zorder=2,
+              color=[styles[name][0] for name in drawn])
+    for slot, value in zip(slots, values):
+        axis.annotate(digits % value, (value, slot), xytext=(4, 0),
+                      textcoords="offset points", va="center",
+                      fontsize=LEGEND_FONT_SIZE, color=INK_SECONDARY)
+    axis.set_yticks(list(slots))
+    # Down the page in the order the models were given, rather than up from the
+    # origin, which would put the first of them at the bottom.
+    axis.invert_yaxis()
+
+
+def _name_rows(axes, drawn: Sequence[str], styles: dict) -> None:
+    """The model names once, against the leftmost panel; the rest share the rows."""
+    axes[0].set_yticklabels([styles[name][1] for name in drawn])
+    for axis in axes[1:]:
+        axis.set_yticklabels([])
+        # A tick mark with no number beside it points at nothing; the rows are
+        # already named once, at the left of the plate.
+        axis.tick_params(axis="y", length=0.0)
+
+
+def _bar_plate(drawn: Sequence[str], styles: dict, windows, columns,
+               digits: str, title: str, xlabel, path: Path, *,
+               rule: float | None = None) -> Path:
+    """One bar plate: a panel per window, all of them on one x scale.
+
+    ``columns`` is the bar lengths per panel, already computed -- the absolute
+    plate and the relative one differ in exactly that and in nothing about the
+    drawing, so the scale, the names and the layout are decided once here.
+    """
+    highest = max((max(values, default=0.0) for values in columns), default=0.0)
+    size = (BAR_NAMES_WIDTH + BAR_PANEL_WIDTH * len(windows), BAR_FIGURE_HEIGHT)
+
+    figure, axes = _panels(len(windows), size, grid="x")
+    for axis, (window, _), values in zip(axes, windows, columns):
+        _bars_on(axis, drawn, styles, values, digits)
+        if rule is not None:
+            axis.axvline(rule, linestyle=":", linewidth=RULE_LINEWIDTH,
+                         color=INK_SECONDARY, alpha=0.7, zorder=3)
+        axis.set_xlabel(xlabel(window))
+        # The margin is room past the longest bar for the number written at its end.
+        axis.set_xlim(0.0, highest * 1.22)
+
+    _name_rows(axes, drawn, styles)
+    return _finish(figure, axes[0], title, path, handles=[])
+
+
+def draw_bars(results: dict, styles: dict, budget: str, directory: Path) -> list[Path]:
+    """One plate per metric of :data:`BAR_PLATES`, in kelvin.
+
+    The headline comparison: a panel per time window, a bar per model, ordered
+    down the page as the ablation is. The bars run horizontally so the names can
+    be read as names -- five of them, up to fourteen characters, tilted under a
+    vertical bar or stacked into two lines are both worse than a plain left-hand
+    column.
+    """
+    drawn = [name for name in styles if name in results]
+    written = []
+    for slug, metric, digits, windows in BAR_PLATES:
+        columns = [
+            [read(results[name]["validation"]) for name in drawn]
+            for _, read in windows
+        ]
+        written.append(_bar_plate(
+            drawn, styles, windows, columns, digits,
+            f"Valid {metric} ({budget})", lambda window: f"{window}   [K]",
+            directory / f"bar_{slug}.png",
+        ))
+    return written
+
+
+def draw_relative(results: dict, styles: dict, budget: str,
+                  directory: Path) -> list[Path]:
+    """The same plates as a ratio of the baseline's numbers.
+
+    Each bar is ``baseline / model`` in percent, so :data:`BASELINE_MODEL` is
+    100 % by construction and a model with half its error is 200 %: past the rule
+    is better, and how far past is how many times better. Dividing that way round
+    rather than ``model / baseline`` is what makes a *smaller* error the *longer*
+    bar, which is the direction a plate of improvements has to run in.
+
+    These are the plates to read when the question is how much the prior bought,
+    where :func:`draw_bars` answers how large the error is. They are the same
+    numbers, and neither substitutes for the other: a ratio is blind to the size
+    of what it divides, and a halving of an error already far inside the solver's
+    own tolerance is not the same result as a halving of one that is not.
+    """
+    drawn = [name for name in styles if name in results]
+    if not drawn:
+        raise ValueError("draw_relative: no model to draw")
+    baseline = BASELINE_MODEL if BASELINE_MODEL in drawn else drawn[0]
+
+    written = []
+    for slug, metric, _, windows in BAR_PLATES:
+        columns = []
+        for _, read in windows:
+            reference = read(results[baseline]["validation"])
+            columns.append([
+                100.0 * reference / read(results[name]["validation"])
+                for name in drawn
+            ])
+        written.append(_bar_plate(
+            drawn, styles, windows, columns, "%.0f%%",
+            f"{metric}: improvement over {styles[baseline][1]} ({budget})",
+            lambda window: f"{window}   [%]",
+            directory / f"bar_{slug}_relative.png",
+            # The baseline's own bar ends exactly here, so the rule is also the
+            # line that separates better than it from worse.
+            rule=100.0,
+        ))
+    return written
+
+
+def draw_time(curves: dict, styles: dict, budget: str, path: Path) -> Path:
+    """RMSE and worst case per time step, one line per model.
+
+    Which is *when* each model is wrong, where :func:`draw_metrics` has it in two
+    windows and :func:`draw_bars` at one number each. Every row of the step goes
+    into both panels; :data:`TIME_CUTS` are drawn as rules, so the two ``>=``
+    windows of the other two plates can be read straight off this one.
+
+    Both are log scaled. The beam switches on at ``t = 0`` into a field that is
+    briefly steeper than anything that follows, and the first step's error is
+    orders above the rest -- on a linear axis it would flatten every later step
+    onto the floor.
+    """
+    drawn = [name for name in styles if name in curves]
+    panels = (("RMSE [K]", "rmse"), ("max |error| [K]", "max"))
+
+    figure, axes = _panels(len(panels), TIME_FIGURE_SIZE)
+    for axis, (label, key) in zip(axes, panels):
+        for cut in TIME_CUTS:
+            axis.axvline(cut, linestyle=":", linewidth=RULE_LINEWIDTH,
+                         color=INK_SECONDARY, alpha=0.5, zorder=1)
+        for name in drawn:
+            curve = curves[name]
+            axis.plot(curve["time"], curve[key], linestyle="-",
+                      linewidth=LINEWIDTH, color=styles[name][0],
+                      label=styles[name][1], zorder=2)
+        axis.set_yscale("log")
+        axis.set_xlabel("Time [s]")
+        axis.set_ylabel(label)
+
+    return _finish(figure, axes[-1], f"Error against Time ({budget})", path)
+
+
+def draw_metrics(results: dict, styles: dict, budget: str, path: Path) -> Path:
+    """One point per model, its worst case against its RMSE, over two windows.
+
+    The two axes say different things about the same residual -- the RMSE is what
+    a model does on a typical row, the worst case the one row it does most badly
+    on -- and a model can be low on either while high on the other, which is a
+    position on this plate rather than a height on the bar one.
+
+    The panels are the whole validation split, the rows before ``TIME_CUTS[-1]``
+    -- the opening transient -- and the rows from it, once that transient has
+    passed; the last two partition the first. *Both* coordinates are taken over
+    the window the panel names, never one over each: a typical error and a worst
+    error describe a population, and reading them against each other only means
+    something when it is the same population.
+
+    The middle panel's x is a copy of the left one's whenever the worst error is
+    in the transient, and its y is not -- an RMSE is an average over the window,
+    and the transient is a twentieth of the run. That is what the panel is for.
+
+    All three share both scales, so a model keeps its place between them and the
+    distance it moves is what the window cost it.
+    """
+    windows = (
+        ("whole split", lambda half: (half["max"], half["rmse"])),
+        (f"t < {LATE_CUT} s",
+         lambda half: (half["max_before"][LATE_CUT], half["rmse_before"][LATE_CUT])),
+        (f"t >= {LATE_CUT} s",
+         lambda half: (half["max_after"][LATE_CUT], half["rmse_after"][LATE_CUT])),
+    )
+    drawn = [name for name in styles if name in results]
+    placed = [
+        [read(results[name]["validation"]) for name in drawn] for _, read in windows
+    ]
+
+    figure, axes = _panels(len(windows), METRICS_FIGURE_SIZE)
+    for index, (axis, (window, _), points) in enumerate(zip(axes, windows, placed)):
+        for name, (worst, rmse) in zip(drawn, points):
+            colour = styles[name][0]
+            axis.scatter(worst, rmse, s=42.0, color=colour, linewidths=0.0,
+                         zorder=3)
+            # Named on the first panel only, which doubles as the key for the
+            # rest: the cut windows draw the same five models in the same five
+            # colours, and two models that a window has drawn together carry
+            # names that overlap where the points do.
+            if index == 0:
+                axis.annotate(styles[name][1], (worst, rmse), xytext=(7, 4),
+                              textcoords="offset points",
+                              fontsize=LEGEND_FONT_SIZE, color=colour)
+        axis.set_xlabel(f"Max Error [K]   ({window})")
+        axis.set_ylabel(f"RMSE [K]   ({window})")
+
+    # One pair of limits for both panels, from the corners of both clouds at
+    # once. Set after the loop because the second panel's points are not known
+    # while the first is being drawn.
+    flat = [point for points in placed for point in points]
+    for index, limit in enumerate((axes[0].set_xlim, axes[0].set_ylim)):
+        low = min(value[index] for value in flat)
+        high = max(value[index] for value in flat)
+        # Room for the names, which sit outside the points they belong to and
+        # would otherwise be cut off by the frame.
+        margin = 0.18 * (high - low or abs(high) or 1.0)
+        for axis in axes:
+            (axis.set_xlim if index == 0 else axis.set_ylim)(low - margin,
+                                                             high + margin)
+
+    return _finish(figure, axes[0], f"Worst Case against RMSE ({budget})", path)
+
+
+def draw_iterations(collected: dict, styles: dict, metric, title: str, ylabel: str,
+                    path: Path, *, ylog: bool = False) -> Path:
+    """``metric`` against the iteration budget, one line per model.
+
+    The budgets are ordered by the count their labels stand for rather than by
+    the order they were walked in, so a ``--iters`` given out of order still
+    draws left to right. A label that is not a count at all -- a bare checkpoint
+    tag -- puts every budget at an evenly spaced position instead, labelled with
+    the tag itself, there being no axis to place it on.
+    """
+    budgets = [(iterations_of(label), label) for label in collected]
+    counted = all(count is not None for count, _ in budgets)
+    if counted:
+        budgets.sort()
+        positions = {label: count for count, label in budgets}
+    else:
+        positions = {label: index for index, (_, label) in enumerate(budgets)}
+    order = [label for _, label in budgets]
+
+    figure, axis = _frame()
+    for name, (colour, label) in styles.items():
+        drawn = [budget for budget in order if name in collected[budget]]
+        axis.plot([positions[budget] for budget in drawn],
+                  [metric(collected[budget][name]) for budget in drawn],
+                  linestyle="-", marker="o", markersize=MARKER_SIZE,
+                  linewidth=LINEWIDTH, color=colour, label=label)
+
+    # A tick per budget and no others: the four are not evenly spaced, and a
+    # locator's own round numbers would land between them.
+    axis.set_xticks([positions[budget] for budget in order])
+    if counted:
+        axis.xaxis.set_major_formatter(FuncFormatter(_si_tick))
+    else:
+        axis.set_xticklabels(order)
+    if ylog:
+        axis.set_yscale("log")
+
+    axis.set_xlabel("Number of Iterations")
+    axis.set_ylabel(ylabel)
+    return _finish(figure, axis, title, path)
+
+
+def draw_all(collected: dict, curves: dict, scatter: str, directory: Path) -> None:
+    """Every figure ``--graph`` writes, into ``directory``.
+
+    Eight of them, and deliberately not more: each one has to say something the
+    others do not. What is *not* drawn, and why, is in the module docstring.
+    """
+    styles = styles_of(list(collected[scatter]))
+    print()
+    draw_bars(collected[scatter], styles, scatter, directory)
+    draw_relative(collected[scatter], styles, scatter, directory)
+    draw_metrics(collected[scatter], styles, scatter,
+                 directory / "scatter_metrics.png")
+    draw_time(curves, styles, scatter, directory / "time_error.png")
+
+    if len(collected) < 2:
+        print("[graph] one budget only, so there is no curve over the budgets to "
+              "draw; drop --pick, or give --iters two of them or more")
+        return
+
+    draw_iterations(collected, styles, lambda record: record["validation"]["rmse"],
+                    "Valid RMSE", "RMSE [K]", directory / "iter_rmse.png")
+    draw_iterations(collected, styles, lambda record: record["validation"]["max"],
+                    "Valid Max Error", "max |error| [K]",
+                    directory / "iter_max.png")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -536,11 +1256,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS))
     parser.add_argument(
+        "--iters",
+        nargs="+",
+        default=list(ITER_PICKS),
+        metavar="BUDGET",
+        help="the iteration budgets to walk, one table each: "
+        f"{', '.join(ITER_PICKS)}. A value that is none of those is taken as a "
+        "checkpoint tag of its own, so a budget this list does not know yet can "
+        "still be named. Ignored when --pick is given",
+    )
+    parser.add_argument(
         "--pick",
-        default="snap0.1",
-        help="checkpoint tag: any substring of the stem (snap0.1, ceded, ex1, "
-        "64x3-175W-snap0.1, ...), or `base` for the untagged 0.4 s run. The most "
-        "recently written match wins, so narrow it when a model has more than one",
+        default=None,
+        help="checkpoint tag: any substring of the stem (snap0.1-s0, snap0.1, "
+        "ceded, ex1, ...), or `base` for the untagged 0.4 s run. The most "
+        "recently written match wins, so narrow it when a model has more than "
+        "one. Giving it prints the single table it names instead of the --iters "
+        "sweep",
     )
     parser.add_argument(
         "--width",
@@ -572,9 +1304,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--seed",
         type=int,
-        default=42,
+        default=0,
         help="seeds the split, and the draws the sampled PINN terms are averaged "
-        "over; must match the run for the split to be reproduced",
+        "over; must match the run for the split to be reproduced. The default "
+        "matches the `-s0` of the default --pick; pass 42 for the untagged runs",
     )
     parser.add_argument("--device", default=None)
     parser.add_argument(
@@ -598,21 +1331,57 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--json", type=Path, default=None, help="also write every number to this file"
     )
+
+    figures = parser.add_argument_group("figures")
+    figures.add_argument(
+        "--graph",
+        action="store_true",
+        help="also draw the table: six plates of the --scatter-iter budget -- "
+        "one bar plate per metric in kelvin and again as a ratio of the "
+        "baseline's, the worst case against the RMSE over three time windows, "
+        "and the error per time step -- and the RMSE and worst case over every "
+        "budget walked",
+    )
+    figures.add_argument(
+        "--graph-dir",
+        type=Path,
+        default=DEFAULT_GRAPH_DIR,
+        help="where --graph writes its pngs (default: figures/result)",
+    )
+    figures.add_argument(
+        "--scatter-iter",
+        default=SCATTER_ITER,
+        metavar="BUDGET",
+        help="the budget the six single-budget plates are drawn from; the last "
+        "one walked, if this run has no such table",
+    )
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    args = parse_args(argv)
-    dtype = torch.float64 if args.double else torch.float32
-    torch.set_default_dtype(dtype)
-    device = resolve_device(args.device)
-    print(f"[setup] device={device} dtype={dtype}")
+def evaluate(
+    args: argparse.Namespace,
+    pick: str,
+    device,
+    dtype,
+    corpora: dict,
+    curves: dict | None = None,
+) -> dict:
+    """Every number for one checkpoint tag, one record per model.
 
+    ``corpora`` is passed in rather than built here so that a sweep over several
+    tags loads each corpus once. The tag chooses the weights; which rows those
+    weights are scored on depends on the corpus and the exclusion alone, and
+    those are what the cache is keyed by.
+
+    ``curves``, when given, is filled with one per-time-step RMSE and worst case
+    per model, over the validation split. Only the budget the per-step plate is
+    drawn from passes it, so a sweep does not accumulate curves it will not draw.
+    """
     # The checkpoints first: they need no corpus, and rebuilding them up front
     # fails on a bad `--pick` immediately rather than after a nine-million-row load.
     agents, payloads, checkpoints = {}, {}, {}
     for name in args.models:
-        checkpoint = pick_checkpoint(name, args.pick, args.width)
+        checkpoint = pick_checkpoint(name, pick, args.width)
         checkpoints[name] = checkpoint
         agents[name] = build_agent(name, checkpoint, device=device)
         # `build_agent` reads the file too, but keeps only what it needs to rebuild
@@ -623,7 +1392,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Keyed by the two things that decide the rows, so the four models share one
     # load whenever their names agree on both -- which, for a single `--pick`,
     # they do.
-    corpora: dict[tuple[Path, int], SimulationDataset] = {}
     print(f"[split] seed={args.seed} val-fraction={args.val_fraction:g}")
 
     results: dict[str, dict] = {}
@@ -655,6 +1423,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         # The one constant that makes the four `loss` columns the same quantity:
         # the characteristic dT every objective divides its residual by.
         scale = float(model.temperature_scale)
+        validation = scored(agent, val_split, scale, args.chunk,
+                            by_step=curves is not None)
+        if curves is not None:
+            # Straight back out of the record: it is the one entry `--json` could
+            # not serialise, and the one nothing in the tables reads.
+            curves[name] = validation.pop("by_step")
         record = {
             "checkpoint": str(checkpoints[name]),
             "data_dir": str(key[0]),
@@ -664,7 +1438,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "checkpoint_val_rmse": float(payload["val_rmse"]),
             "ceded_rows": ceded,
             "train": scored(agent, train_split, scale, args.chunk),
-            "validation": scored(agent, val_split, scale, args.chunk),
+            "validation": validation,
             "gate": gate_scalars(model),
         }
         record["split_reproduced"] = reproduced(record)
@@ -705,16 +1479,63 @@ def main(argv: Sequence[str] | None = None) -> None:
             }
         results[name] = record
 
-    report_splits(results)
-    report_gates(results)
-    for name, record in results.items():
-        if "pinn" in record:
-            report_pinn(name, record["pinn"])
+    return results
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    dtype = torch.float64 if args.double else torch.float32
+    torch.set_default_dtype(dtype)
+    device = resolve_device(args.device)
+    print(f"[setup] device={device} dtype={dtype}")
+
+    # `--pick` names one tag and means the single table it always meant; without
+    # it the budgets are walked, each one a tag of its own.
+    if args.pick is not None:
+        budgets = [(args.pick, args.pick)]
+    else:
+        budgets = [(label, ITER_PICKS.get(label, label)) for label in args.iters]
+
+    # Outside the loop: the budgets differ by which weights they read, not by
+    # which rows those weights are scored against, so one load serves them all.
+    corpora: dict[tuple[Path, int], SimulationDataset] = {}
+
+    # Which budget the scatter plates come from has to be settled before the
+    # sweep, because that is the one evaluation which has to keep its rows.
+    scatter, curves = None, {}
+    if args.graph:
+        walked = [label for label, _ in budgets]
+        scatter = args.scatter_iter if args.scatter_iter in walked else walked[-1]
+        if scatter != args.scatter_iter:
+            print(f"[graph] no {args.scatter_iter} table in this run; the scatter "
+                  f"plates are drawn from {scatter} instead")
+
+    collected: dict[str, dict] = {}
+    for label, pick in budgets:
+        if len(budgets) > 1:
+            print()
+            print(f"===== iter {label} " + "=" * 40)
+        results = evaluate(
+            args, pick, device, dtype, corpora,
+            curves=curves if label == scatter else None,
+        )
+        report_splits(results)
+        report_gates(results)
+        for name, record in results.items():
+            if "pinn" in record:
+                report_pinn(name, record["pinn"])
+        collected[label] = results
 
     if args.json is not None:
+        # One tag keeps the shape it has always written; a sweep has to say which
+        # budget each table belongs to, so it nests them under the label.
+        payload = collected[budgets[0][0]] if len(budgets) == 1 else collected
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        args.json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\n[save] {args.json}")
+
+    if args.graph:
+        draw_all(collected, curves, scatter, args.graph_dir)
 
 
 if __name__ == "__main__":

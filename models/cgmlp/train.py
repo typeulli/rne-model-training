@@ -243,6 +243,32 @@ def main(argv: list[str] | None = None) -> None:
         )
     print(f"[setup] {args.epochs} epochs x {args.steps_per_epoch} steps x {args.batch_size} rows")
 
+    def log_gate(at: int) -> tuple[float, float | None]:
+        """``(p, b)`` of the gate at step ``at``, written to TensorBoard.
+
+        The two learnable scalars are the whole of what the gate contributes on
+        top of the dense stack -- `p` the floor of `G = g + p`, `b` the offset
+        added after it -- so they are logged together and at the same cadence.
+        Neither reads a random number and neither is written back to the model,
+        so the batch stream and the weights are bit for bit what they were
+        before this existed.
+
+        `b` is absent from a model built with `use_bias=False`, and is then not
+        logged rather than logged as a zero it does not have.
+        """
+        offset = float(model.gate_offset.detach())
+        writer.add_scalar("gate/offset", offset, at)
+        bias = None if model.bias is None else float(model.bias.detach())
+        if bias is not None:
+            writer.add_scalar("gate/bias", bias, at)
+        return offset, bias
+
+    # Step 0 is the initialisation itself, which is not a point any epoch
+    # produces: the first one lands a thousand steps in, by which time both
+    # scalars have already moved. A trajectory drawn from these needs the end it
+    # started from.
+    log_gate(0)
+
     step = 0
     validated_at = 0
     for epoch in range(1, args.epochs + 1):
@@ -307,8 +333,7 @@ def main(argv: list[str] | None = None) -> None:
             model.eval()
             rmse, worst = evaluate(model, val_inputs, val_target)
             model.train()
-        gate_offset = float(model.gate_offset.detach())
-        writer.add_scalar("gate/offset", gate_offset, step)
+        gate_offset, gate_bias = log_gate(step)
         improved = best.update(
             rmse,
             {
@@ -326,6 +351,7 @@ def main(argv: list[str] | None = None) -> None:
         print(
             f"[epoch {epoch:3d}/{args.epochs}] train={running:.4e} "
             f"val_rmse={rmse:8.3f}K val_max={worst:9.3f}K p={gate_offset:+7.4f} "
+            + ("" if gate_bias is None else f"b={gate_bias:+7.4f} ") +
             f"lr={current_lr:.2e}{'  *' if improved else ''}"
         )
 

@@ -60,7 +60,7 @@ Examples::
 
     python interpret.py
     python interpret.py --models cjmlp --positions -8 -3.19 0 2
-    python interpret.py --top 20 --pick snap0.1
+    python interpret.py --top 20 --pick base
     python interpret.py --scale shared
 """
 
@@ -664,7 +664,7 @@ def draw_concentration(
             axis.plot(offsets_mm, table[:, column], color=colour, linewidth=2.0,
                       marker="o", markersize=5)
             ends.append((float(offsets_mm[-1]), float(table[-1, column]), name, colour))
-        # Direct-labelled as well as coloured: three series, and the aqua of
+        # Direct-labelled as well as coloured: five series, and the aqua of
         # `cjmlp` sits under 3:1 against the surface, so the label is the relief.
         low, high = axis.get_ylim()
         for _, value, name, colour in sorted(ends, key=lambda item: item[1]):
@@ -778,12 +778,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--models", nargs="+", default=["cmlp", "cgmlp", "cjmlp"])
+    parser.add_argument("--models", nargs="+", default=["cmlp", "cgmlp", "cjmlp", "cimlp", "cemlp"])
     parser.add_argument(
         "--pick",
-        default="base",
-        help="checkpoint tag: `base` for the untagged 64x3-175W run, else a "
-        "substring of the stem",
+        default="snap0.1-s0",
+        help="checkpoint tag: a substring of the stem (snap0.1-s0, snap0.1, "
+        "ceded, ex1, ...), or `base` for the untagged 64x3-175W run. The default "
+        "is the seed-0 run on the 0.1 s corpus, which every model drawn here is "
+        "fitted at",
     )
     parser.add_argument(
         "--positions",
