@@ -179,12 +179,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--align-every",
         type=int,
-        default=0,
+        default=1000,
         metavar="N",
         help="every N iterations, differentiate each loss term separately and log "
         "the pairwise cosines and gradient norms under `align/`; 0 disables it. "
-        "Costs one extra backward pass per term when it fires, so it is off by "
-        "default. See utils.gradient_alignment",
+        "Costs one extra backward pass per term when it fires (default: every "
+        "1000). See utils.gradient_alignment",
     )
     parser.add_argument(
         "--align-curvature",

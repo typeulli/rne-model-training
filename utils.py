@@ -108,8 +108,16 @@ def resolve_lr(args: Any) -> float:
     return DEFAULT_LR[getattr(args, "optimizer", "adam")]
 
 
-def build_optimizer(parameters: Any, args: Any, lr: float) -> torch.optim.Optimizer:
+def build_optimizer(parameters: Any, args: Any, lr: float | torch.Tensor, fused: bool = False,
+                    capturable: bool = False) -> torch.optim.Optimizer:
     """Adam, or L-BFGS with a strong-Wolfe line search.
+
+    ``fused`` runs Adam's update as one kernel, which also reads
+    ``optimizer.found_inf`` (1 skips the step) on the device, so a caller can
+    skip a non-finite step without waiting for it. Left ``False``, Adam is
+    built as before (passing ``fused=False`` would turn its foreach path off).
+    ``capturable`` (with ``fused``) lets that step be captured in a CUDA graph;
+    ``lr`` is then a tensor on the device, which the caller fills each step.
 
     L-BFGS is a quasi-Newton method: it approximates the curvature of the loss
     from the gradients of the *previous* steps. That approximation is only
@@ -131,6 +139,8 @@ def build_optimizer(parameters: Any, args: Any, lr: float) -> torch.optim.Optimi
             max_iter=args.lbfgs_max_iter,
             line_search_fn="strong_wolfe",
         )
+    if fused:
+        return torch.optim.Adam(parameters, lr=lr, fused=True, capturable=capturable)
     return torch.optim.Adam(parameters, lr=lr)
 
 
