@@ -18,6 +18,10 @@ data/
 *.npy
 *.npz
 
+# Archives and logs
+*.zip
+*.log
+
 # Python
 __pycache__/
 *.py[cod]
