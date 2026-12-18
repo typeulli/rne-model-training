@@ -26,6 +26,15 @@ answers for every node, so ``R`` is scored on the whole grid.
 ``rho c_p R / dt`` over ``rho c_p dT / t_scale``, ``dT`` the corpus's largest rise
 and ``t_scale`` its longest heating time.
 
+:class:`ResidualTally` splits the term as the paper's appendix C does, into the
+PDE, IC and BC losses a plain PINN would take apart (:data:`TERMS`): at a pair with
+``n >= 1``, the mean square over the interior nodes (PDE) and over the bottom, top
+and side nodes (BC, and each face set alone, ``BC_bottom``, ``BC_top``,
+``BC_side``); at ``n = 0``, over every node (IC). Their mean over the pairs,
+weighted by the interior's and the faces' shares of the grid and by 1, is the term
+itself. The bottom takes its edges, the top its edges, the sides the rest of the
+faces (:data:`REGIONS`).
+
 For a CUDA graph (``pksegnet_joint --cuda-graph``) the same pairs, from the same
 draws, come as one flat tensor of fixed size (:meth:`SolverResidual.pack`): a row
 for each of the ``2 * batch`` fields, the one at ``t = 0`` a copy of its pair's
@@ -55,6 +64,10 @@ from .sdon.model import AMBIENT_TEMPERATURE
 from .sdon.segments import STRAIGHT, THETA_DIMS, Normalisation, heating_times, segments_at
 
 import heat_torch  # noqa: E402
+
+# The grid's node sets, apart (SolverResidual.regions), and the terms ResidualTally reads off them.
+REGIONS = ("interior", "bottom", "top", "side")
+TERMS = ("R", "PDE", "IC", "BC", "BC_bottom", "BC_top", "BC_side")
 
 
 class BlendedSegNet:
@@ -127,6 +140,14 @@ class SolverResidual:
         self.bottom = torch.zeros(self.shape[2], dtype=torch.bool, device=device)
         self.bottom[0] = True
         self.scale = float(time_scale) / (self.dt * float(temperature_rise))
+        # stats(): the REGIONS as masks over the flat grid; the bottom and top keep their edges.
+        regions = torch.zeros(len(REGIONS), *self.shape, device=device, dtype=dtype)
+        regions[0, 1:-1, 1:-1, 1:-1] = 1.0
+        regions[1, :, :, 0] = 1.0
+        regions[2, :, :, -1] = 1.0
+        regions[3] = 1.0 - regions[:3].sum(0)
+        self.regions = regions.view(len(REGIONS), -1)
+        self.region_nodes = [int(n) for n in self.regions.sum(1).tolist()]
 
         # Each run's path, its power P(t) in W, and how many steps fit in its heating.
         self.paths, self.levels, counts = [], [], []
@@ -171,11 +192,28 @@ class SolverResidual:
             raise ValueError(f"run {run} at {time} s is not one straight segment")
         return theta[0], lit[0] / self.max_power, heating_times(kind, theta, self.norm)[0] / self.snap_dt
 
-    def draw(self) -> tuple:
-        """One step's draws: SegNet inputs for both times of each pair, and the pairs' times."""
-        picks = self.rng.integers(self.offsets[-1], size=self.batch)
-        runs = np.searchsorted(self.offsets, picks, side="right") - 1
-        steps = picks - self.offsets[runs]
+    def _pairs(self, pairs: Sequence[tuple[int, int]] | None) -> tuple[np.ndarray, np.ndarray]:
+        """``(runs, steps)``: of ``pairs`` when given, else of :attr:`batch` pairs drawn."""
+        if pairs is None:
+            picks = self.rng.integers(self.offsets[-1], size=self.batch)
+            runs = np.searchsorted(self.offsets, picks, side="right") - 1
+            return runs, picks - self.offsets[runs]
+        runs, steps = np.asarray(pairs, dtype=np.int64).reshape(-1, 2).T
+        if len(runs) != self.batch or np.any(steps < 0) or np.any(steps >= self.counts[runs]):
+            raise ValueError(f"need {self.batch} (run, step) pairs, each step inside its run's heating")
+        return runs, steps
+
+    def initial_pairs(self) -> list[tuple[int, int]]:
+        """``(run, 0)`` of every run: the pairs whose earlier field is the ambient start."""
+        return [(run, 0) for run in range(len(self.paths)) if self.counts[run] > 0]
+
+    def draw(self, pairs: Sequence[tuple[int, int]] | None = None) -> tuple:
+        """One step's draws: SegNet inputs for both times of each pair, and the pairs' times.
+
+        ``pairs``, :attr:`batch` ``(run, step)`` pairs, are taken as they are when given;
+        the generator is then left untouched.
+        """
+        runs, steps = self._pairs(pairs)
         rows_theta, rows_power, rows_index, rows_owner = [], [], [], []
         for i, (run, n) in enumerate(zip(runs, steps)):
             for owner, time in ((i, n * self.dt), (self.batch + i, (n + 1) * self.dt)):
@@ -222,13 +260,34 @@ class SolverResidual:
         """Mean squared scaled ``R`` over every node of ``drawn`` (from :meth:`draw`)."""
         return self.residual(model, drawn).pow(2).mean()
 
+    def initial(self, drawn: tuple) -> Tensor:
+        """``[batch]``, True at the pairs of ``drawn`` (from :meth:`draw`) whose earlier field is the ambient start."""
+        owner = drawn[3]
+        return ~torch.isin(torch.arange(self.batch, device=owner.device), owner)
+
+    def stats(self, residual: Tensor, initial: Tensor) -> Tensor:
+        """``[batch, 9]`` of a scaled ``residual``, for :meth:`ResidualTally.add`.
+
+        Each pair's sum of squares over each of the :data:`REGIONS`, its largest ``|R|`` on
+        each, and 1 where ``initial`` (:meth:`initial`, :meth:`packed_initial`) marks it as at
+        ``n = 0``. With no masked indexing, a CUDA graph can hold it.
+        """
+        flat = residual.flatten(1)[:, None, :]
+        return torch.cat([(flat.pow(2) * self.regions).sum(-1), (flat.abs() * self.regions).amax(-1),
+                          initial.to(residual.dtype)[:, None]], 1)
+
+    def tally(self) -> "ResidualTally":
+        """An empty :class:`ResidualTally` for this residual's :meth:`stats`."""
+        return ResidualTally(self.region_nodes, self.scale, self.device, self.dtype)
+
     # -- fixed size, for a CUDA graph -------------------------------------------
 
-    def pack(self) -> np.ndarray:
-        """:meth:`draw`'s pairs, from the same draws, flat as :meth:`unpack` reads them."""
-        picks = self.rng.integers(self.offsets[-1], size=self.batch)
-        runs = np.searchsorted(self.offsets, picks, side="right") - 1
-        steps = picks - self.offsets[runs]
+    def pack(self, pairs: Sequence[tuple[int, int]] | None = None) -> np.ndarray:
+        """:meth:`draw`'s pairs, from the same draws, flat as :meth:`unpack` reads them.
+
+        ``pairs`` are taken as :meth:`draw` takes them.
+        """
+        runs, steps = self._pairs(pairs)
         theta, power, index, start, beam = (np.zeros(shape) for shape in self.layout.values())
         for i, (run, n) in enumerate(zip(runs, steps)):
             run = int(run)
@@ -295,3 +354,75 @@ class SolverResidual:
     def packed_loss(self, model, packed: Tensor) -> Tensor:
         """:meth:`loss` at a :meth:`pack` on the device."""
         return self.packed_residual(model, packed).pow(2).mean()
+
+    def packed_initial(self, packed: Tensor) -> Tensor:
+        """:meth:`initial` of a :meth:`pack` on the device."""
+        return self.unpack(packed)[3][: self.batch] > 0
+
+
+class ResidualTally:
+    """:meth:`SolverResidual.stats` summed and maximised over pairs on the device, read by :meth:`summary`.
+
+    :meth:`add` is in-place on a fixed tensor, so a CUDA graph can hold it, and reads
+    nothing back.
+    """
+
+    def __init__(self, region_nodes: Sequence[int], scale: float, device: torch.device,
+                 dtype: torch.dtype) -> None:
+        self.region_nodes = [int(n) for n in region_nodes]
+        self.scale = float(scale)
+        # [0:4] squares by region at n >= 1, [4:8] at n = 0; [8] pairs at n >= 1, [9] at
+        # n = 0; [10:14] largest |R| by region at n >= 1, [14] at n = 0.
+        self.state = torch.zeros(15, device=device, dtype=dtype)
+
+    def reset(self) -> None:
+        self.state.zero_()
+
+    def add(self, stats: Tensor, weight: Tensor | None = None) -> None:
+        """Takes in ``stats`` (:meth:`SolverResidual.stats`), each pair counted ``weight`` times (0 or 1)."""
+        first = stats[:, 8] if weight is None else stats[:, 8] * weight
+        later = (1.0 - stats[:, 8]) if weight is None else (1.0 - stats[:, 8]) * weight
+        s = self.state
+        s[0:4].add_((later[:, None] * stats[:, 0:4]).sum(0))
+        s[4:8].add_((first[:, None] * stats[:, 0:4]).sum(0))
+        s[8].add_(later.sum())
+        s[9].add_(first.sum())
+        s[10:14].copy_(torch.maximum(s[10:14], (later[:, None] * stats[:, 4:8]).amax(0)))
+        s[14].copy_(torch.maximum(s[14], (first * stats[:, 4:8].amax(1)).amax()))
+
+    def summary(self) -> dict[str, dict[str, float]]:
+        """The :data:`TERMS` over the pairs taken in, by kind (one read from the device).
+
+        ``mean``: the paper's losses, means over every pair taken in (a pair the term does
+        not cover counts 0), so ``R = lambda_PDE PDE + IC + lambda_BC BC``. ``cond``: means
+        over the pairs a term covers, ``n = 0`` for IC and ``n >= 1`` for the rest (R, over
+        every pair, is ``mean``'s). ``rms_K`` and ``max_K``: the root mean square and the
+        largest ``|R|`` over those pairs' nodes, in K a solver step. ``pairs``: the pairs
+        taken in, and those at ``n = 0``. A term no pair covers is left out.
+        """
+        v = self.state.tolist()
+        later, first, n_later, n_first, peak_later, peak_first = (
+            v[0:4], v[4:8], v[8], v[9], v[10:14], v[14])
+        inner, bottom, top, side = self.region_nodes
+        pairs = n_later + n_first
+        # Each term: (sum of squares, nodes a pair, pairs it covers, largest |R|).
+        terms = {
+            "R": (sum(later) + sum(first), sum(self.region_nodes), pairs, max(max(peak_later), peak_first)),
+            "PDE": (later[0], inner, n_later, peak_later[0]),
+            "IC": (sum(first), sum(self.region_nodes), n_first, peak_first),
+            "BC": (sum(later[1:]), bottom + top + side, n_later, max(peak_later[1:])),
+            "BC_bottom": (later[1], bottom, n_later, peak_later[1]),
+            "BC_top": (later[2], top, n_later, peak_later[2]),
+            "BC_side": (later[3], side, n_later, peak_later[3]),
+        }
+        out = {"mean": {}, "cond": {}, "rms_K": {}, "max_K": {},
+               "pairs": {"pairs": pairs, "n0_pairs": n_first}}
+        for name, (square, nodes, covered, peak) in terms.items():
+            if pairs > 0:
+                out["mean"][name] = square / nodes / pairs
+            if covered > 0:
+                if name != "R":
+                    out["cond"][name] = square / nodes / covered
+                out["rms_K"][name] = math.sqrt(square / nodes / covered) / self.scale
+                out["max_K"][name] = peak / self.scale
+        return out

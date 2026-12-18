@@ -30,6 +30,29 @@ step) pairs with every validation, as ``val/residual`` (the scaled mean square
 ``loss/physics`` is) and ``val/residual_K`` (its root mean square in K per step), at
 any ``--physics-weight``, 0 included.
 
+The residual is also split as the paper's appendix C does
+(:class:`~models._segresidual.ResidualTally`), into ``R`` (the term itself), ``PDE``
+(interior nodes), ``BC`` (bottom, top and side nodes; and each alone, ``BC_bottom``,
+``BC_top``, ``BC_side``) of the pairs with ``n >= 1``, and ``IC`` (every node) of
+those with ``n = 0``, so that ``R = lambda_PDE PDE + IC + lambda_BC BC``, the lambdas
+the interior's and the faces' shares of the grid. With every ``--scalar-every``:
+
+- ``physics_step/<term>``: the logged step's pairs alone (``R`` is ``loss/physics``);
+- ``physics_window/<term>``: the same over every step since the last log;
+- ``physics_cond/<term>``: over those steps, the mean over the pairs a term covers
+  alone -- ``n = 0`` for IC, ``n >= 1`` for the rest -- and ``pairs``, ``n0_pairs``;
+- ``physics_rms_K/<term>``, ``physics_max_K/<term>``: the root mean square and the
+  largest ``|R|`` over those pairs' nodes, in K a solver step.
+
+With ``--val-residual``, every validation adds ``val_physics/<term>`` (as
+``physics_step/`` has it, over the PAIRS; ``R`` is ``val/residual``) with
+``<term>_rms_K`` and ``<term>_max_K``, and ``val_physics_n0/IC``, ``IC_rms_K``,
+``IC_max_K`` over the first step of every held-out run, which the PAIRS seldom hold.
+A term no pair covers is left out. ``loss/``'s and ``grad_norm/``'s scalars get
+``loss_window/``, ``loss_max/``, ``grad_norm_window/`` and ``grad_norm_max/``: their mean
+and largest value over every step since the last log. All of them only watch: the
+step is the same without them.
+
 ``--align-every N`` differentiates each half's terms apart every N iterations -- its
 data term, the residual (``pde``) and, with ``--weier``, its branch fit -- on one probe
 of snapshots, no-heat segments and residual pairs drawn once from generators of its
@@ -59,7 +82,11 @@ same fitted weights, on the step's snapshots (``loss/weier_base``,
 ``loss/weier_patch``; held out, ``val/weier_base``, ``val/weier_patch``). A half's
 fit counts towards its own step's finite check. Not with ``--gate``. ``--weier-free``
 has both halves' branches give their weights as ratios to the free-space ones, as
-``segnet --weier-free`` does.
+``segnet --weier-free`` does. ``--weier-basis`` reads both on the solver's own Green
+function, laser and radiation kernels, to ``data_varP_weier_basis.npz``'s physics
+weights, as ``segnet --weier-basis`` does. ``--weier-rank R`` keeps both halves'
+radiation ratios to the same R directions of the training snapshots', as ``segnet
+--weier-rank`` does, with no branch fit.
 
 ``--cuda-graph`` records a training step once, as two CUDA graphs, and replays them,
 as ``segnet --cuda-graph`` does (:mod:`models.sdon_seg.train`): the host sends a
@@ -75,6 +102,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,8 +129,10 @@ from .. import _pathdon
 from .._seggate import KINDS as GATE_KINDS
 from .._seggate import gate_config
 from .._segresidual import BlendedSegNet, SolverResidual
+from .._segweier import BASIS_TARGET_FILE as WEIER_BASIS_FILE
+from .._segweier import SHAPE_FILE as WEIER_SHAPE_FILE
 from .._segweier import TARGET_FILE as WEIER_FILE
-from .._segweier import weier_config, weight_loss
+from .._segweier import discrete_config, load_shape, weier_config, weight_loss
 from .._segwindow import window_weight
 from ..pksegnet.model import PkSegNet
 from ..sdon.model import AMBIENT_TEMPERATURE
@@ -121,6 +151,35 @@ MODEL_NAME = "pksegnet_joint"
 HALVES = ("base", "patch")
 # --align-every's default with the physics term on.
 ALIGN_EVERY = 1000
+
+
+class Window:
+    """A few scalars' sums and maxima over the steps since the last log, on the device.
+
+    :meth:`add` is in-place on fixed tensors, so a CUDA graph can hold it; the caller
+    counts the steps in :attr:`steps`.
+    """
+
+    def __init__(self, names: list[str], device: torch.device, dtype: torch.dtype) -> None:
+        self.names = list(names)
+        self.total = torch.zeros(len(self.names), device=device, dtype=dtype)
+        self.peak = torch.full((len(self.names),), -math.inf, device=device, dtype=dtype)
+        self.steps = 0
+
+    def add(self, values: Tensor) -> None:
+        """Takes in one step's ``values``, in :attr:`names`' order."""
+        self.total.add_(values)
+        self.peak.copy_(torch.maximum(self.peak, values))
+
+    def read(self) -> list[tuple[str, float, float]]:
+        """``(name, mean, max)`` of each scalar over :attr:`steps`."""
+        return [(name, total / max(self.steps, 1), peak)
+                for name, total, peak in zip(self.names, self.total.tolist(), self.peak.tolist())]
+
+    def reset(self) -> None:
+        self.total.zero_()
+        self.peak.fill_(-math.inf)
+        self.steps = 0
 
 
 def masked_loss(predicted: Tensor, target: Tensor, keep: Tensor, scale: float) -> Tensor:
@@ -281,6 +340,15 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="give each kernel's weight as its ratio to the free-space one, "
                              "W q (1 + MLP_w(q)), in both halves, starting at the free-space field "
                              "(--weier)")
+    parser.add_argument("--weier-basis", action="store_true",
+                        help="read on the solver's own Green function instead, a laser and a "
+                             "radiation kernel per whole-step age bin, both weights as ratios to "
+                             "W q, in both halves (models/_segweier.py); needs --weier and "
+                             f"scripts/make_weier_basis.py's {WEIER_SHAPE_FILE} and {WEIER_BASIS_FILE}")
+    parser.add_argument("--weier-rank", type=int, default=None, metavar="R",
+                        help="fix the laser's weights at W q and keep the radiation's ratios to the "
+                             "top R directions of the training snapshots', amplitudes (N b)(M t) "
+                             "from the branch and trunk, in both halves; no branch fit (--weier-basis)")
     parser.add_argument("--band", type=float, nargs=2, required=True, metavar=("INNER", "OUTER"),
                         help="the blend band about each lit segment's beam, m: the base leaves the "
                              "nodes nearer than INNER to the patch, which is fitted nearer than OUTER")
@@ -408,18 +476,44 @@ def main(argv: list[str] | None = None) -> None:
     weier = weier_fit = None
     if args.weier_free and not args.weier:
         raise SystemExit("--weier-free needs --weier")
+    if args.weier_basis and not args.weier:
+        raise SystemExit("--weier-basis needs --weier")
+    if args.weier_basis and args.weier_free:
+        raise SystemExit("--weier-basis gives its weights as ratios to W q already; drop --weier-free")
+    if args.weier_rank is not None and not args.weier_basis:
+        raise SystemExit("--weier-rank needs --weier-basis")
+    if args.weier_rank is not None and not 1 <= args.weier_rank <= args.weier:
+        raise SystemExit(f"--weier-rank must be 1 .. {args.weier} (--weier)")
+    # The branches' fit to the targets: on with --weier, but not on a rank readout.
+    fit_weier = bool(args.weier) and not args.weier_rank
+    modes = None
     if args.weier:
         if args.gate:
             raise SystemExit("--weier and --gate both rewrite a lit straight move's readout; pick one")
         if args.latent_dim != args.weier:
             raise SystemExit(f"--weier {args.weier} makes each latent component a bin: "
                              f"pass --latent-dim {args.weier}")
-        weier = weier_config(args.weier, config, diffusivity, (runs.steps - 1) * runs.snap_dt,
-                             args.max_power)
+        if args.weier_basis:
+            shape = args.data_dir / WEIER_SHAPE_FILE
+            if not shape.exists():
+                raise SystemExit(f"{shape} missing: run scripts/make_weier_basis.py first")
+            weier = discrete_config(args.weier, config, diffusivity, (runs.steps - 1) * runs.snap_dt,
+                                    args.max_power, load_shape(shape))
+        else:
+            weier = weier_config(args.weier, config, diffusivity, (runs.steps - 1) * runs.snap_dt,
+                                 args.max_power)
         weier_fit = runs.load_weier(weier)
         if args.weier_free:
             # Added once the targets are read: their basis is the same either way.
             weier["free"] = True
+        if args.weier_basis:
+            # Added once the targets are read, from this run's own training snapshots.
+            weier["radiation"]["ratio"] = runs.radiation_ratio(args.weier)
+        if args.weier_rank:
+            weier["rank"] = args.weier_rank
+            started = time.time()
+            modes = runs.radiation_modes(args.weier, args.weier_rank)
+            modes_time = time.time() - started
         base_architecture["weier"] = patch_architecture["weier"] = weier
     architectures = {"base": base_architecture, "patch": patch_architecture}
     # Each half from the weights its own trainer would start it from at this seed.
@@ -427,6 +521,8 @@ def main(argv: list[str] | None = None) -> None:
     for half, model_class in (("base", SegNet), ("patch", PkSegNet)):
         torch.manual_seed(args.seed)
         models[half] = model_class(**architectures[half]).to(device=device, dtype=dtype)
+        if modes is not None:
+            models[half].segcell.set_rank_basis(*modes)
     base, patch = models["base"], models["patch"]
     blend = BlendedSegNet(base, patch)
     counts = {half: model.count_parameters() for half, model in models.items()}
@@ -460,12 +556,26 @@ def main(argv: list[str] | None = None) -> None:
     physics_weight = args.physics_weight
     physics = (SolverResidual(trained, *residual_args, args.seed, device, dtype)
                if physics_weight > 0 else None)
-    held_physics, residual_draws = None, []
+    held_physics, residual_draws, initial_draws = None, [], []
     if args.val_residual > 0:
         held_physics = SolverResidual(held, *residual_args, args.seed + 4, device, dtype)
         residual_draws = [torch.as_tensor(held_physics.pack(), device=device) if args.cuda_graph
                           else held_physics.draw()
                           for _ in range(math.ceil(args.val_residual / args.physics_batch))]
+        # val_physics_n0/'s pairs: every held-out run's first step, taken without the
+        # generator, in whole draws, the last filled up with copies weighted 0.
+        firsts = held_physics.initial_pairs()
+        for start in range(0, len(firsts), args.physics_batch):
+            chunk = firsts[start : start + args.physics_batch]
+            weight = (torch.arange(args.physics_batch, device=device) < len(chunk)).to(dtype)
+            chunk = chunk + [chunk[-1]] * (args.physics_batch - len(chunk))
+            initial_draws.append((torch.as_tensor(held_physics.pack(chunk), device=device)
+                                  if args.cuda_graph else held_physics.draw(chunk), weight))
+        residual_initial = sum(int((held_physics.packed_initial(drawn) if args.cuda_graph
+                                    else held_physics.initial(drawn)).sum())
+                               for drawn in residual_draws)
+    val_tally = held_physics.tally() if held_physics else None
+    first_tally = held_physics.tally() if held_physics else None
     align_every = (args.align_every if args.align_every is not None
                    else ALIGN_EVERY if physics_weight > 0 else 0)
     if args.align_curvature and align_every <= 0:
@@ -498,15 +608,23 @@ def main(argv: list[str] | None = None) -> None:
         return float((predicted - AMBIENT_TEMPERATURE).abs().mean())
 
     @torch.no_grad()
-    def val_residual() -> tuple[float, float]:
-        """``(scaled mean square, root mean square in K)`` of the residual over ``residual_draws``."""
+    def val_residual() -> tuple[float, float, dict, dict]:
+        """``(scaled mean square, root mean square in K)`` of the residual over ``residual_draws``,
+        and the :meth:`~models._segresidual.ResidualTally.summary` of those pairs and of
+        ``initial_draws``' counted ones."""
         total = seen = 0.0
+        val_tally.reset()
+        first_tally.reset()
         for drawn in residual_draws:
             residual = held_physics.residual(blend, drawn)
             total = total + residual.pow(2).sum()
             seen += residual.numel()
+            val_tally.add(held_physics.stats(residual, held_physics.initial(drawn)))
         mean = float(total) / max(seen, 1.0)
-        return mean, math.sqrt(mean) / held_physics.scale
+        for drawn, weight in initial_draws:
+            residual = held_physics.residual(blend, drawn)
+            first_tally.add(held_physics.stats(residual, held_physics.initial(drawn)), weight)
+        return mean, math.sqrt(mean) / held_physics.scale, val_tally.summary(), first_tally.summary()
 
     def weier_losses(rows: Tensor, inputs: tuple) -> dict[str, Tensor]:
         """Each half's ``loss/weier_<half>``: its branch on snapshots ``inputs`` (kind, theta, power,
@@ -558,7 +676,24 @@ def main(argv: list[str] | None = None) -> None:
               + (f", alpha={gate['diffusivity']:.4g} m^2/s, d={gate['thickness'] * 1e3:g} mm, "
                  f"{gate['images']} images either side" if gate["kind"] == "rosenthal" else "")
               + f"; floor p starts at {float(base.segcell.gate_offset):g}")
-    if weier:
+    if weier and args.weier_rank:
+        rho = torch.tensor(weier["radiation"]["ratio"], dtype=torch.float64)
+        lost = float((rho - modes[0] @ modes[1]).norm() / rho.norm())
+        print(f"[setup] weier: {args.weier} age bins on lit straight moves, both halves, the solver's "
+              f"own Green function, a laser and a radiation kernel each; ages {weier['ages'][1]} .. "
+              f"{weier['ages'][-1]} steps ({weier['edges'][-1]:.3g} s); laser weights W q, the "
+              f"radiation's W q P (a0 + (N b)(M t)) on {args.weier_rank} directions of the training "
+              f"snapshots' ratios ({modes_time:.1f} s), the same P in both; |rho - P P^T rho| / |rho| = "
+              f"{lost:.3g}; no branch fit (--weier-weight unused)")
+    elif weier and args.weier_basis:
+        ratio = weier["radiation"]["ratio"]
+        print(f"[setup] weier: {args.weier} age bins on lit straight moves, both halves, the solver's "
+              f"own Green function, a laser and a radiation kernel each; ages {weier['ages'][1]} .. "
+              f"{weier['ages'][-1]} steps ({weier['edges'][-1]:.3g} s); each branch fitted to "
+              f"{WEIER_BASIS_FILE} x {args.weier_weight:g} (horizon {weier_fit['horizon']:.3f} s); "
+              f"weights as ratios to W q, the radiation's from its corpus ratio "
+              f"({min(ratio):.3g} .. {max(ratio):.3g})")
+    elif weier:
         edges = weier["edges"]
         print(f"[setup] weier: {args.weier} heat kernels on lit straight moves, both halves, age bins "
               f"{edges[1]:.3g} .. {edges[-1]:.3g} s (log-uniform in depth spread); each branch fitted "
@@ -570,13 +705,37 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[setup] physics: solver-step residual on the blended field x {physics_weight:g}, "
               f"{args.physics_batch} (run, step) pairs a step from {int(physics.counts.sum())} "
               f"(dt={physics.dt:g} s), scaled by {physics.scale:.4g}")
+    split_by = physics or held_physics
+    if split_by:
+        inner, bottom, top, side = split_by.region_nodes
+        grid_nodes = sum(split_by.region_nodes)
+        print(f"[setup] physics split: R = lambda_PDE PDE + IC + lambda_BC BC, lambda_PDE = "
+              f"{inner}/{grid_nodes}, lambda_BC = {bottom + top + side}/{grid_nodes} "
+              f"(bottom {bottom}, top {top}, side {side} nodes)")
     if held_physics:
-        print(f"[setup] val residual over {len(residual_draws) * args.physics_batch} held-out pairs")
+        print(f"[setup] val residual over {len(residual_draws) * args.physics_batch} held-out pairs "
+              f"({residual_initial} at n = 0); val_physics_n0/ over the first step of "
+              f"{len(held_physics.initial_pairs())} held-out runs")
 
     progress = tqdm(range(1, args.iterations + 1), desc=MODEL_NAME, unit="it",
                     disable=args.no_progress, dynamic_ncols=True)
     grad_norm = {half: torch.zeros((), device=device, dtype=dtype) for half in HALVES}
     physics_loss = torch.zeros((), device=device, dtype=dtype)
+    # physics_step/'s pairs (the last step's stats), physics_window/ and the rest over the
+    # steps since the last log, and the loss/ and grad_norm/ scalars' *_window/ and *_max/.
+    physics_stats = torch.zeros(args.physics_batch, 9, device=device, dtype=dtype)
+    step_tally = physics.tally() if physics else None
+    window_tally = physics.tally() if physics else None
+    window = Window([f"loss/{half}" for half in HALVES]
+                    + ([f"loss/weier_{half}" for half in HALVES] if fit_weier else [])
+                    + [f"grad_norm/{half}" for half in HALVES], device, dtype)
+
+    def window_values(losses: dict, weiers: dict, norms: dict) -> Tensor:
+        """One step's :attr:`Window.names` values."""
+        return torch.stack([losses[half] for half in HALVES]
+                           + ([weiers[half] for half in HALVES] if fit_weier else [])
+                           + [norms[half] for half in HALVES]).detach()
+
     skipped = {half: torch.zeros((), dtype=torch.long, device=device) for half in HALVES}
     train_rows = torch.as_tensor(runs.train_rows, device=device)
 
@@ -610,7 +769,7 @@ def main(argv: list[str] | None = None) -> None:
                       (region(kind, theta) < 1).to(dtype))
         align_residual = SolverResidual(trained, *residual_args, args.seed + 6, device, dtype)
         aligned = (align_rows, align_base, align_patch, align_residual.draw())
-        align_terms = ("data", "pde", "weier") if weier else ("data", "pde")
+        align_terms = ("data", "pde", "weier") if fit_weier else ("data", "pde")
         align_weights = SimpleNamespace(data=1.0, pde=physics_weight, weier=args.weier_weight)
         # Each half's last measurement, for the second-order family; None keeps it first-order.
         align_state = {half: {} for half in HALVES} if args.align_curvature else None
@@ -626,9 +785,9 @@ def main(argv: list[str] | None = None) -> None:
                 "patch": masked_loss(patch.box_fields(*patch_rows), patch_target, patch_keep,
                                      runs.max_rise)}
         pde = align_residual.loss(blend, pairs)
-        fitted = weier_losses(rows, patch_rows[:4]) if weier else {}
+        fitted = weier_losses(rows, patch_rows[:4]) if fit_weier else {}
         for half, model in models.items():
-            components = {"data": data[half], "pde": pde, **({"weier": fitted[half]} if weier else {})}
+            components = {"data": data[half], "pde": pde, **({"weier": fitted[half]} if fit_weier else {})}
             metrics = gradient_alignment(components, model.parameters(), align_weights, align_terms,
                                          None if align_state is None else align_state[half])
             for name, value in metrics.items():
@@ -661,7 +820,8 @@ def main(argv: list[str] | None = None) -> None:
         step_loss = {half: torch.zeros((), device=device, dtype=dtype) for half in HALVES}
         step_norm = {half: torch.zeros((), device=device, dtype=dtype) for half in HALVES}
         step_physics = torch.zeros((), device=device, dtype=dtype)
-        step_weier = {half: torch.zeros((), device=device, dtype=dtype) for half in HALVES}
+        step_stats = torch.zeros(args.physics_batch, 9, device=device, dtype=dtype)
+        step_weier ={half: torch.zeros((), device=device, dtype=dtype) for half in HALVES}
         step_pairs = torch.zeros(physics.pack_size, device=device, dtype=dtype) if physics else None
 
         def make_batch() -> tuple:
@@ -690,26 +850,30 @@ def main(argv: list[str] | None = None) -> None:
                     "patch": masked_loss(patch.box_fields(*patch_rows), patch_target, patch_keep,
                                          runs.max_rise)}
             total = loss["base"] + loss["patch"]
-            if weier:
+            if fit_weier:
                 # Each branch on the snapshots alone: the no-heat segments have no fitted weights.
                 weier_loss = weier_losses(step_index, patch_rows[:4])
                 total = total + args.weier_weight * (weier_loss["base"] + weier_loss["patch"])
             if physics:
-                physics_loss = physics.packed_loss(blend, step_pairs)
+                residual = physics.packed_residual(blend, step_pairs)
+                physics_loss = residual.pow(2).mean()  # physics.packed_loss, its residual kept
                 total = total + physics_weight * physics_loss
                 step_physics.copy_(physics_loss.detach())
+                step_stats.copy_(physics.stats(residual.detach(), physics.packed_initial(step_pairs)))
+                window_tally.add(step_stats)
             total.backward()
             for half, model in models.items():
                 gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                own = (loss[half] + args.weier_weight * weier_loss[half]) if weier else loss[half]
+                own = (loss[half] + args.weier_weight * weier_loss[half]) if fit_weier else loss[half]
                 finite = torch.isfinite(gradient_norm) & torch.isfinite(own)
                 optimizers[half].found_inf = (~finite).float()
                 optimizers[half].step()
                 skipped[half].add_(~finite)
                 step_loss[half].copy_(loss[half].detach())
                 step_norm[half].copy_(gradient_norm)
-                if weier:
+                if fit_weier:
                     step_weier[half].copy_(weier_loss[half].detach())
+            window.add(window_values(step_loss, step_weier, step_norm))
 
         # Warm up off the graph (cuBLAS, Adam's state) on a drawn set of pairs, then put
         # back all that moved.
@@ -737,6 +901,9 @@ def main(argv: list[str] | None = None) -> None:
                         value.zero_()
         for tally in skipped.values():
             tally.zero_()
+        window.reset()
+        if window_tally:
+            window_tally.reset()
         del weights
         make_graph, fit_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
         if args.zero_samples:
@@ -754,9 +921,13 @@ def main(argv: list[str] | None = None) -> None:
             # The val residual: one draw captured, replayed over residual_draws.
             residual_pairs = residual_draws[0].clone()
             residual_total = torch.zeros((), device=device, dtype=dtype)
+            residual_stats = torch.zeros(args.physics_batch, 9, device=device, dtype=dtype)
 
             def add_residual() -> None:
-                residual_total.add_(held_physics.packed_residual(blend, residual_pairs).pow(2).sum())
+                residual = held_physics.packed_residual(blend, residual_pairs)
+                residual_total.add_(residual.pow(2).sum())
+                residual_stats.copy_(held_physics.stats(residual,
+                                                        held_physics.packed_initial(residual_pairs)))
 
             side.wait_stream(torch.cuda.current_stream())
             with torch.no_grad(), torch.cuda.stream(side):
@@ -768,14 +939,24 @@ def main(argv: list[str] | None = None) -> None:
                 add_residual()
 
             @torch.no_grad()
-            def val_residual() -> tuple[float, float]:
-                """``(scaled mean square, root mean square in K)`` of the residual over ``residual_draws``."""
+            def val_residual() -> tuple[float, float, dict, dict]:
+                """``(scaled mean square, root mean square in K)`` of the residual over ``residual_draws``,
+                and the :meth:`~models._segresidual.ResidualTally.summary` of those pairs and of
+                ``initial_draws``' counted ones."""
                 residual_total.zero_()
+                val_tally.reset()
+                first_tally.reset()
                 for packed in residual_draws:
                     residual_pairs.copy_(packed)
                     residual_graph.replay()
+                    val_tally.add(residual_stats)
                 mean = float(residual_total) / (len(residual_draws) * args.physics_batch * nodes)
-                return mean, math.sqrt(mean) / held_physics.scale
+                # The first steps on the same graph; what they add to residual_total is not read.
+                for packed, weight in initial_draws:
+                    residual_pairs.copy_(packed)
+                    residual_graph.replay()
+                    first_tally.add(residual_stats, weight)
+                return mean, math.sqrt(mean) / held_physics.scale, val_tally.summary(), first_tally.summary()
         print(f"[setup] cuda graph: training step, val chunks"
               f"{' and val residual' if held_physics else ''} captured "
               f"({torch.cuda.memory_reserved(device) / 2**30:.1f} GB reserved)")
@@ -798,6 +979,7 @@ def main(argv: list[str] | None = None) -> None:
                 physics.draw_into(step_pairs)
             fit_graph.replay()
             loss, grad_norm, physics_loss, weier_loss = step_loss, step_norm, step_physics, step_weier
+            physics_stats = step_stats
             for half in HALVES:
                 scheduled[half].step()
                 schedulers[half].step()
@@ -834,19 +1016,22 @@ def main(argv: list[str] | None = None) -> None:
                     "patch": masked_loss(patch.box_fields(*patch_rows), patch_target, patch_keep,
                                          runs.max_rise)}
             total = loss["base"] + loss["patch"]
-            if weier:
+            if fit_weier:
                 # Each branch on the snapshots alone: the no-heat segments have no fitted weights.
                 weier_loss = weier_losses(batch_rows, patch_rows[:4])
                 total = total + args.weier_weight * (weier_loss["base"] + weier_loss["patch"])
                 weier_loss = {half: value.detach() for half, value in weier_loss.items()}
             if physics:
-                physics_loss = physics.loss(blend, drawn)
+                residual = physics.residual(blend, drawn)
+                physics_loss = residual.pow(2).mean()  # physics.loss, its residual kept
                 total = total + physics_weight * physics_loss
                 physics_loss = physics_loss.detach()
+                physics_stats = physics.stats(residual.detach(), physics.initial(drawn))
+                window_tally.add(physics_stats)
             total.backward()
             for half, model in models.items():
                 grad_norm[half] = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                own = (loss[half] + args.weier_weight * weier_loss[half]) if weier else loss[half]
+                own = (loss[half] + args.weier_weight * weier_loss[half]) if fit_weier else loss[half]
                 finite = torch.isfinite(grad_norm[half]) & torch.isfinite(own)
                 if fused:
                     optimizers[half].found_inf = (~finite).float()  # 1: Adam leaves the step undone
@@ -855,6 +1040,8 @@ def main(argv: list[str] | None = None) -> None:
                     optimizers[half].step()
                 skipped[half] += ~finite
                 schedulers[half].step()
+            window.add(window_values(loss, weier_loss if fit_weier else {}, grad_norm))
+        window.steps += 1
 
         if iteration % args.scalar_every == 0 or iteration == 1:
             values = {half: loss[half].detach().item() for half in HALVES}
@@ -863,10 +1050,26 @@ def main(argv: list[str] | None = None) -> None:
                 writer.add_scalar(f"grad_norm/{half}", float(grad_norm[half]), iteration)
             if physics:
                 writer.add_scalar("loss/physics", float(physics_loss), iteration)
-            if weier:
+                step_tally.reset()
+                step_tally.add(physics_stats)
+                for name, value in step_tally.summary()["mean"].items():
+                    writer.add_scalar(f"physics_step/{name}", value, iteration)
+                summary = window_tally.summary()
+                for kind, group in (("mean", "physics_window"), ("cond", "physics_cond"),
+                                    ("pairs", "physics_cond"), ("rms_K", "physics_rms_K"),
+                                    ("max_K", "physics_max_K")):
+                    for name, value in summary[kind].items():
+                        writer.add_scalar(f"{group}/{name}", value, iteration)
+                window_tally.reset()
+            if fit_weier:
                 for half in HALVES:
                     writer.add_scalar(f"loss/weier_{half}", float(weier_loss[half]), iteration)
-            writer.add_scalar("lr", schedulers["base"].get_last_lr()[0], iteration)
+            for name, mean, peak in window.read():
+                group, key = name.split("/")
+                writer.add_scalar(f"{group}_window/{key}", mean, iteration)
+                writer.add_scalar(f"{group}_max/{key}", peak, iteration)
+            window.reset()
+            writer.add_scalar("lr",schedulers["base"].get_last_lr()[0], iteration)
             progress.set_postfix(base=f"{values['base']:.3e}", patch=f"{values['patch']:.3e}",
                                  best=f"{best['base'].best:.2f}K")
 
@@ -893,12 +1096,25 @@ def main(argv: list[str] | None = None) -> None:
                 f"| base RMSE={val['base']['rmse']:7.3f}K | patch RMSE={val['patch']['rmse']:7.3f}K "
                 f"| no-heat MAE={zero:6.3f}K")
             if held_physics:
-                mean, kelvin = val_residual()
+                mean, kelvin, held_split, first_split = val_residual()
                 writer.add_scalar("val/residual", mean, iteration)
                 writer.add_scalar("val/residual_K", kelvin, iteration)
+                for name, value in held_split["mean"].items():
+                    writer.add_scalar(f"val_physics/{name}", value, iteration)
+                for kind in ("rms_K", "max_K"):
+                    for name, value in held_split[kind].items():
+                        writer.add_scalar(f"val_physics/{name}_{kind}", value, iteration)
+                if "IC" in first_split["cond"]:
+                    writer.add_scalar("val_physics_n0/IC", first_split["cond"]["IC"], iteration)
+                    for kind in ("rms_K", "max_K"):
+                        writer.add_scalar(f"val_physics_n0/IC_{kind}", first_split[kind]["IC"], iteration)
+                held_mean = held_split["mean"]
                 progress.write(f"[resid {iteration:6d}] val residual={mean:.4e} "
-                               f"({kelvin:.4f} K a step)")
-            if weier:
+                               f"({kelvin:.4f} K a step) | PDE={held_mean['PDE']:.4e} "
+                               f"IC={held_mean['IC']:.4e} BC={held_mean['BC']:.4e} | first steps "
+                               f"IC={first_split['cond'].get('IC', math.nan):.4e} "
+                               f"({first_split['rms_K'].get('IC', math.nan):.4f} K a step)")
+            if fit_weier:
                 fitted = weier_error()
                 for half in HALVES:
                     writer.add_scalar(f"val/weier_{half}", fitted[half], iteration)
@@ -931,7 +1147,7 @@ def main(argv: list[str] | None = None) -> None:
                         "model_class": model_class.__name__,
                         "params_non_embedding": rest,
                         "params_embedding": embedding,
-                        **({"weier_loss": {"weight": args.weier_weight, **weier_fit}} if weier else {}),
+                        **({"weier_loss": {"weight": args.weier_weight, **weier_fit}} if fit_weier else {}),
                         "joint": {
                             "partner": paths[other].name,
                             "blend_val_rmse": val["blend"]["rmse"],
@@ -962,6 +1178,8 @@ def main(argv: list[str] | None = None) -> None:
          **({"cuda_graph": True} if args.cuda_graph else {}),
          **({"weier": args.weier, "weier_weight": args.weier_weight} if weier else {}),
          **({"weier_free": True} if args.weier_free else {}),
+         **({"weier_basis": True} if args.weier_basis else {}),
+         **({"weier_rank": args.weier_rank} if args.weier_rank else {}),
          **({"align_every": align_every} if align_every else {}),
          **({"align_curvature": True} if args.align_curvature else {})},
         {"hparam/val_rmse": best["base"].best},

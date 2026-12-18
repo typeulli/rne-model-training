@@ -21,6 +21,7 @@ segments' fields, built once, and the move in progress at each time.
 from __future__ import annotations
 
 import json
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -44,83 +45,173 @@ SHARED = ("grid_shape", "spacing", "steps", "diffusivity", "power_samples", "nor
           "snapshot_dt", "temperature_offset", "temperature_scale", "bottom")
 
 
+# CUDA graphs captured by :meth:`PkSegNetAgent._replay`, per base model and shared by
+# every agent built on the same pair of model objects: they read only the two models'
+# weights, so another path reuses them. They go with the model.
+_GRAPHS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# One warm-up stream per device: cuBLAS keeps a workspace for every stream it meets.
+_WARMUP: dict[str, torch.cuda.Stream] = {}
+
+
 class PkSegNetAgent(FastSegNetAgent):
     def __init__(self, model: SegNet, patch: PkSegNet, path: Toolpath, power, max_power: float,
                  bounds: Tensor, shape: tuple[int, int, int], device: torch.device | str = "cpu",
-                 **kwargs) -> None:
+                 graphs: bool = True, **kwargs) -> None:
         # Set first: the base class builds every finished segment's field, through
         # `_segment_fields`, inside its own __init__.
         self.patch_model = patch.to(torch.device(device)).eval()
         self.band = patch.band
+        self.graphs = graphs and torch.device(device).type == "cuda"
         super().__init__(model, path, power, max_power, bounds, shape, device=device, **kwargs)
 
+        # The finished segments' sum at each end, in mode space: row n holds the first
+        # n segments, each decayed to the n-th end, so the sum at any later time is
+        # one decay of one row.
+        with torch.no_grad():
+            sums = [torch.zeros_like(self.spectrum)]
+            for n in range(len(self.ends)):
+                gap = self.ends[n] - self.ends[n - 1] if n else 0.0
+                sums.append(sums[-1] * self._decay(gap) + self.modes[n])
+            self.cumulative = torch.stack(sums)  # [S + 1, nx, ny, mz]
+
+    def _replay(self, name: str, fn, *inputs: Tensor) -> Tensor:
+        """``fn(*inputs)``; on a GPU, outside autograd, replayed from a CUDA graph captured
+        the first time these shapes are asked, so its few hundred small kernels go in one launch."""
+        if not self.graphs or torch.is_grad_enabled():  # a graph carries no gradient
+            return fn(*inputs)
+        graphs = _GRAPHS.setdefault(self.model, {})
+        key = (name, str(self.device), tuple((tuple(t.shape), t.dtype) for t in inputs))
+        if key not in graphs or graphs[key][3]() is not self.patch_model:
+            static = [t.clone() for t in inputs]
+            if str(self.device) not in _WARMUP:
+                _WARMUP[str(self.device)] = torch.cuda.Stream(self.device)
+            side = _WARMUP[str(self.device)]
+            side.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    fn(*static)
+            torch.cuda.current_stream(self.device).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = fn(*static)
+            graphs[key] = (graph, static, out, weakref.ref(self.patch_model))
+        graph, static, out, _ = graphs[key]
+        for buffer, value in zip(static, inputs):
+            buffer.copy_(value)
+        graph.replay()
+        return out.clone()
+
     def _blend(self, base: Tensor, kind: Tensor, theta: Tensor, p: Tensor, index: Tensor) -> Tensor:
-        """``base + w (patch - base)`` for these segments' dimensionless fields ``[S, N]``."""
-        cell = self.model.segcell
-        weight = window_weight(kind, theta, self.model.normalisation, cell.grid_x, cell.grid_y,
-                               self.grid_shape[2], self.band)
-        rows = torch.nonzero(weight.amax(1) > 0).squeeze(1)
-        if rows.numel() == 0:
-            return base
-        patch = self.patch_model.segcell(kind[rows], theta[rows], p[rows], index[rows])
+        """``base + w (patch - base)`` for these segments' dimensionless fields ``[S, N]``.
+
+        The patch is made on each segment's box only (:meth:`PkSegCell.box_origin`),
+        which holds every node with ``w > 0``; everywhere else the field is ``base``.
+        """
+        cell, patch = self.model.segcell, self.patch_model
+        pcell = patch.segcell
+        ix0, iy0 = pcell.box_origin(kind, theta)
+        weight = patch.crop_box(window_weight(kind, theta, self.model.normalisation, cell.grid_x,
+                                              cell.grid_y, self.grid_shape[2], self.band), ix0, iy0)
+        field = pcell.field(kind, theta, *pcell.codes(kind, theta, p, index),
+                            pcell.box_factors(kind, theta, ix0, iy0), pcell.box_gate(kind, theta, ix0, iy0),
+                            pcell.box_gaussians(kind, theta, ix0, iy0))
+        box = patch.crop_box(base, ix0, iy0)
+        mixed = torch.where(weight > 0, box + weight * (field - box), box)
+
+        nx, ny, nz = self.grid_shape
+        width = pcell.box_width
+        steps = torch.arange(width, device=base.device)
+        rows = torch.arange(base.size(0), device=base.device)[:, None, None]
         out = base.clone()
-        out[rows] = base[rows] + weight[rows] * (patch - base[rows])
+        out.view(-1, nx, ny, nz)[rows, (ix0[:, None] + steps)[:, :, None],
+                                 (iy0[:, None] + steps)[:, None, :]] = mixed.view(-1, width, width, nz)
         return out
 
+    def _finished_cell(self, kind: Tensor, theta: Tensor, p: Tensor, index: Tensor) -> Tensor:
+        cell = self.model.segcell
+        return self._blend(cell.field(kind, theta, *cell.codes(kind, theta, p, index)), kind, theta, p, index)
+
     def _segment_fields(self, kind: Tensor, theta: Tensor, p: Tensor, index: Tensor) -> Tensor:
-        return self._blend(super()._segment_fields(kind, theta, p, index), kind, theta, p, index)
+        rows = kind.numel()
+        pad = (-rows) % 8 if self.graphs else 0  # the base class asks 8 at a time: one graph
+        if pad:
+            kind, theta, p, index = (torch.cat([t, t[:1].expand(pad, *t.shape[1:])])
+                                     for t in (kind, theta, p, index))
+        return self._replay("finished", self._finished_cell, kind, theta, p, index)[:rows]
+
+    def _live_cell(self, theta: Tensor, p: Tensor, index: Tensor, live: Tensor) -> Tensor:
+        """``[B, N]``: the straight move in progress at each row, blended; 0 on a row with none."""
+        cell = self.model.segcell
+        kind = torch.full((theta.size(0),), STRAIGHT, device=theta.device, dtype=torch.long)
+        gamma, beta, branch = self._straight_codes(theta, p, index)
+        field = self._blend(cell.field(kind, theta, gamma, beta, branch, cell.local_factors(kind, theta)),
+                            kind, theta, p, index)
+        return torch.where(live[:, None] > 0.5, field, torch.zeros_like(field))
+
+    def _finished(self, times: np.ndarray) -> Tensor:
+        """``[T, N]``: the finished segments' sum at each time, dimensionless."""
+        count = np.searchsorted(self.ends, times + TIME_TOLERANCE, side="right")
+        since = np.where(count > 0, times - self.ends[np.maximum(count - 1, 0)], 0.0).clip(min=0.0)
+        decay = torch.exp(self.spectrum * self._t(since)[:, None, None, None])
+        return self._from_modes(decay * self.cumulative[self._t(count, torch.long)])
 
     def _compute(self, times: np.ndarray) -> Tensor:
-        """``[T, N]`` in K for increasing ``times``; the base class's, with the move in progress blended."""
+        """``[T, N]`` in K for increasing ``times``; the move in progress blended."""
         m, path = self.model, self.path
-
-        finished = np.searchsorted(self.ends, times + TIME_TOLERANCE, side="right")
-        sums, running, done, last = [], None, 0, None
-        for t, f in zip(times, finished):
-            if running is not None:
-                running = running * self._decay(t - last)
-            for n in range(done, int(f)):
-                term = self._decay(max(t - self.ends[n], 0.0)) * self.modes[n]
-                running = term if running is None else running + term
-            done, last = int(f), t
-            sums.append(running if running is not None else torch.zeros_like(self.spectrum))
-        total = self._from_modes(torch.stack(sums))
+        total = self._finished(times)
 
         k = np.searchsorted(path.t_nodes, times - TIME_TOLERANCE, side="right") - 1
         live = (k >= 0) & (k < len(path.on))
         live &= np.where(live, path.t_nodes[np.clip(k + 1, 0, len(path.t_nodes) - 1)] > times + TIME_TOLERANCE, False)
         live &= np.where(live, path.t_nodes[np.clip(k, 0, len(path.t_nodes) - 1)] < times - TIME_TOLERANCE, False)
         if live.any():
-            rows = np.flatnonzero(live)
-            seg = k[rows]
+            # Every row is given a move -- a time with none borrows the first live
+            # one's and is masked out -- so the work has one shape for any times.
+            count = len(times)
+            size = count if not self.graphs or count == 1 else max(count, self.time_chunk)
+            source = np.where(live, np.arange(count), np.flatnonzero(live)[0])
+            source = np.concatenate([source, np.full(size - count, source[0])])
+            seg = k[source]
             t0 = path.t_nodes[seg]
-            tau = times[rows] - t0
+            tau = times[source] - t0
             theta = self.theta_start[seg].copy()
             theta[:, 4] = path.speed[seg] * tau / self.norm.length_mm
             instants = t0[:, None] + tau[:, None] * np.linspace(0.0, 1.0, self.samples)[None]
             p = np.asarray(self.power(instants), dtype=float) * path.on[seg][:, None] / self.max_power
-            index = tau / m.snapshot_dt
-            theta_t, p_t, index_t = self._t(theta), self._t(p), self._t(index)
-            gamma, beta, branch = self._straight_codes(theta_t, p_t, index_t)
-            for s in np.unique(seg):
-                group = np.flatnonzero(seg == s)
-                if self.features is None or self.features[0] != s:
-                    kind_s = torch.tensor([STRAIGHT], device=self.device)
-                    plane, depth = m.segcell.local_factors(kind_s, theta_t[group[:1]])
-                    self.features = (int(s), (plane[0], depth))
-                g = torch.as_tensor(group, device=self.device)
-                field = self._trunk(self.features[1], gamma[g], beta[g], branch[g], theta_t[g])
-                kind_g = torch.full((len(group),), STRAIGHT, device=self.device, dtype=torch.long)
-                total[torch.as_tensor(rows[group], device=self.device)] += self._blend(
-                    field, kind_g, theta_t[g], p_t[g], index_t[g])
+            mask = np.concatenate([live, np.zeros(size - count, dtype=bool)])
+            total = total + self._replay("live", self._live_cell, self._t(theta), self._t(p),
+                                         self._t(tau / m.snapshot_dt), self._t(mask))[:count]
         return m.temperature_offset + m.temperature_scale * total
+
+
+# The pairs `build_agent` has loaded, by checkpoint files and device: a script that builds
+# an agent per path gets the same two model objects every time, and with them the CUDA
+# graphs captured for them (`_GRAPHS`), instead of loading and capturing again. A
+# checkpoint rewritten since (another modification time) is loaded again.
+_PAIRS: dict[tuple, tuple] = {}
 
 
 def build_agent(ceded: Path, patch: Path, toolpath: Path | Toolpath,
                 power: Path | PowerSchedule | float, shape: tuple[int, int, int] | None = None,
                 device: torch.device | str | None = None) -> PkSegNetAgent:
-    """A ceded SegNet and a PkSegNet fixed to one toolpath and power history, checked to fit together."""
+    """A ceded SegNet and a PkSegNet fixed to one toolpath and power history, checked to fit together.
+
+    Agents built on the same two checkpoints share the loaded models: don't change their weights."""
     device = resolve_device(device) if not isinstance(device, torch.device) else device
+    files = tuple(Path(f).resolve() for f in (ceded, patch))
+    key, stamp = (files, str(device)), tuple(f.stat().st_mtime_ns for f in files)
+    if key not in _PAIRS or _PAIRS[key][0] != stamp:
+        _PAIRS[key] = (stamp, *_load_pair(ceded, patch, device))
+    _, model, pk, max_power, bounds, field_shape = _PAIRS[key]
+    path = toolpath if isinstance(toolpath, Toolpath) else Toolpath.load(Path(toolpath))
+    if isinstance(power, (str, Path)):
+        power = PowerSchedule.from_dict(json.loads(Path(power).read_text()))
+    return PkSegNetAgent(model, pk, path, power, max_power, bounds, shape=tuple(shape or field_shape),
+                         device=device)
+
+
+def _load_pair(ceded: Path, patch: Path, device: torch.device) -> tuple:
+    """``(model, pk, max_power, bounds, field_shape)`` from the two checkpoints, checked to fit together."""
     base_payload = load_checkpoint(ceded, map_location=device)
     patch_payload = load_checkpoint(patch, map_location=device)
     if base_payload.get("region") != "ceded":
@@ -141,9 +232,4 @@ def build_agent(ceded: Path, patch: Path, toolpath: Path | Toolpath,
     model.load_state_dict(base_payload["model"])
     pk = PkSegNet(**b)
     pk.load_state_dict(patch_payload["model"])
-    path = toolpath if isinstance(toolpath, Toolpath) else Toolpath.load(Path(toolpath))
-    if isinstance(power, (str, Path)):
-        power = PowerSchedule.from_dict(json.loads(Path(power).read_text()))
-    return PkSegNetAgent(model, pk, path, power, float(base_payload["max_power"]),
-                         base_payload["bounds"], shape=tuple(shape or base_payload["field_shape"]),
-                         device=device)
+    return model, pk, float(base_payload["max_power"]), base_payload["bounds"], base_payload["field_shape"]

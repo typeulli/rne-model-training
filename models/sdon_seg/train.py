@@ -74,6 +74,19 @@ and patch alike, dark moves and turns left as they are; not with ``--gate``.
 ``--weier-free`` has the branch give each weight as its ratio to the free-space one,
 ``W q (1 + MLP_w(q))``, started at 1, so the field starts as the free-space one; the
 fit is still of the weights themselves, to the same targets.
+``--weier-basis`` reads on the solver's own Green function instead (``"basis":
+"discrete"``): whole-step age bins, each with a laser and a radiation kernel, the
+radiation's shape ``weier_basis_shape.npz`` beside the runs and the targets each run's
+``data_varP_weier_basis.npz`` (``scripts/make_weier_basis.py``), physics rather than a
+fit, ``[2J]`` a snapshot. Both weights are ratios to ``W q``, the radiation's started
+at each bin's ratio over the training snapshots, so the field starts at the physics
+one. Not with ``--weier-free``, which it already is.
+``--weier-rank R`` (with ``--weier-basis``) fixes the laser's weights at ``W q`` and
+keeps the radiation's ratios to the top R directions ``P`` of the training snapshots'
+``w^R* / w^L*`` (:func:`models._segweier.rank_basis`, found at setup and kept in the
+checkpoint), their amplitudes ``P^T rho + (N b) (M t)`` from the SegNet's own branch
+and trunk (:class:`models.segnet.model.SegCell`). No branch fit: ``--weier-weight``
+is unused.
 
 Selection is on whole segments held out of training (``--val-fraction`` of the
 runs), never on ``data/toolpath``.
@@ -98,6 +111,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -125,8 +139,10 @@ from .. import _pathdon
 from .._pathdon import ScaledMSELoss, Toolpath
 from .._seggate import KINDS as GATE_KINDS
 from .._seggate import gate_config
+from .._segweier import BASIS_TARGET_FILE as WEIER_BASIS_FILE
+from .._segweier import SHAPE_FILE as WEIER_SHAPE_FILE
 from .._segweier import TARGET_FILE as WEIER_FILE
-from .._segweier import weier_config, weight_loss
+from .._segweier import discrete_config, is_discrete, load_shape, rank_basis, weier_config, weight_loss
 from .._segwindow import window_weight
 from .._varpower import PowerSchedule
 from ..sdon.model import AMBIENT_TEMPERATURE, SDoN
@@ -279,10 +295,30 @@ class SegmentRuns:
 
         Read off each run's ``data_varP_weier.npz`` (``scripts/make_weier_targets.py``),
         whose basis must be ``weier``; returns the ridge and horizon they were fitted with.
+
+        On a discrete basis they are ``data_varP_weier_basis.npz``'s physics weights
+        (``scripts/make_weier_basis.py``), ``[rows, 2J]``: the laser's then the
+        radiation's, as their horizon energies; returns the horizon.
         """
         targets, kappas, fitted = [], [], None
         tables = {}
         for r, k in self.ref:
+            if r not in tables and is_discrete(weier):
+                file = self.runs[r] / WEIER_BASIS_FILE
+                if not file.exists():
+                    raise FileNotFoundError(f"{file} missing: run scripts/make_weier_basis.py "
+                                            f"--bins {len(weier['edges']) - 1} first")
+                table = np.load(file)
+                settings = json.loads(str(table["config"]))
+                if settings["weier"] != weier:
+                    raise ValueError(f"{file} was made on another basis than this run's; "
+                                     "rerun scripts/make_weier_basis.py")
+                setting = {"horizon": settings["horizon"]}
+                if fitted is not None and setting != fitted:
+                    raise ValueError(f"{file} was made with {setting}, other runs with {fitted}")
+                fitted = setting
+                tables[r] = (table["times"], np.concatenate([table["laser"], table["radiation"]], 1),
+                             table["kappa"])
             if r not in tables:
                 file = self.runs[r] / WEIER_FILE
                 if not file.exists():
@@ -308,6 +344,24 @@ class SegmentRuns:
         self.weier_target = torch.as_tensor(np.stack(targets), device=self.device, dtype=self.dtype)
         self.weier_kappa = torch.as_tensor(np.stack(kappas), device=self.device, dtype=self.dtype)
         return fitted
+
+    def radiation_ratio(self, count: int) -> list[float]:
+        """Each bin's ``sum w^R* / sum w^L*`` over the training snapshots (``--weier-basis``'s ``rho``), 0 where no laser heat."""
+        wanted = self.weier_target[torch.as_tensor(self.train_rows, device=self.device)].double()
+        laser, radiation = wanted[:, :count].sum(0), wanted[:, count:].sum(0)
+        return torch.where(laser > 0, radiation / laser.clamp_min(1e-30), torch.zeros_like(laser)).tolist()
+
+    def radiation_modes(self, count: int, rank: int) -> tuple[Tensor, Tensor]:
+        """``--weier-rank``'s ``(P [J, R], a0 [R])``, float64 on the CPU: :func:`models._segweier.rank_basis`
+        of the training snapshots' ``w^R* / w^L*``, missing where a bin holds no laser heat, and
+        ``a0 = P^T rho`` (:meth:`radiation_ratio`)."""
+        wanted = self.weier_target[torch.as_tensor(self.train_rows, device=self.device)].double().cpu()
+        laser, radiation = wanted[:, :count], wanted[:, count:]
+        held = laser > 0
+        ratio = torch.where(held, radiation / torch.where(held, laser, torch.ones_like(laser)),
+                            torch.zeros_like(laser))
+        modes = rank_basis(ratio, held, rank)
+        return modes, modes.T @ torch.tensor(self.radiation_ratio(count), dtype=torch.float64)
 
     def inputs(self, index: Tensor) -> tuple:
         """The model inputs for snapshot rows ``index``, a long tensor on the device."""
@@ -596,6 +650,15 @@ def parse_args(argv: list[str] | None, model_name: str = MODEL_NAME,
     parser.add_argument("--weier-free", action="store_true",
                         help="give each kernel's weight as its ratio to the free-space one, "
                              "W q (1 + MLP_w(q)), starting at the free-space field (--weier)")
+    parser.add_argument("--weier-basis", action="store_true",
+                        help="read on the solver's own Green function instead, a laser and a "
+                             "radiation kernel per whole-step age bin, both weights as ratios to "
+                             "W q (models/_segweier.py); needs --weier and scripts/make_weier_basis.py's "
+                             f"{WEIER_SHAPE_FILE} and {WEIER_BASIS_FILE}")
+    parser.add_argument("--weier-rank", type=int, default=None, metavar="R",
+                        help="fix the laser's weights at W q and keep the radiation's ratios to the "
+                             "top R directions of the training snapshots', amplitudes (N b)(M t) "
+                             "from the branch and trunk; no branch fit (--weier-basis)")
     if patch:
         parser.add_argument("--band", type=float, nargs=2, required=True, metavar=("INNER", "OUTER"),
                             help="the blend band about each lit segment's beam, m; the loss sees "
@@ -717,6 +780,17 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
     weier = weier_fit = None
     if args.weier_free and not args.weier:
         raise SystemExit("--weier-free needs --weier")
+    if args.weier_basis and not args.weier:
+        raise SystemExit("--weier-basis needs --weier")
+    if args.weier_basis and args.weier_free:
+        raise SystemExit("--weier-basis gives its weights as ratios to W q already; drop --weier-free")
+    if args.weier_rank is not None and not args.weier_basis:
+        raise SystemExit("--weier-rank needs --weier-basis")
+    if args.weier_rank is not None and not 1 <= args.weier_rank <= args.weier:
+        raise SystemExit(f"--weier-rank must be 1 .. {args.weier} (--weier)")
+    # The branch's fit to the targets: on with --weier, but not on a rank readout.
+    fit_weier = bool(args.weier) and not args.weier_rank
+    modes = None
     if args.weier:
         if args.gate:
             raise SystemExit("--weier and --gate both rewrite a lit straight move's readout; pick one")
@@ -725,14 +799,31 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
         if args.latent_dim != args.weier:
             raise SystemExit(f"--weier {args.weier} makes each latent component a bin: "
                              f"pass --latent-dim {args.weier}")
-        weier = weier_config(args.weier, config, diffusivity, (runs.steps - 1) * runs.snap_dt,
-                             args.max_power)
+        if args.weier_basis:
+            shape = args.data_dir / WEIER_SHAPE_FILE
+            if not shape.exists():
+                raise SystemExit(f"{shape} missing: run scripts/make_weier_basis.py first")
+            weier = discrete_config(args.weier, config, diffusivity, (runs.steps - 1) * runs.snap_dt,
+                                    args.max_power, load_shape(shape))
+        else:
+            weier = weier_config(args.weier, config, diffusivity, (runs.steps - 1) * runs.snap_dt,
+                                 args.max_power)
         weier_fit = runs.load_weier(weier)
         if args.weier_free:
             # Added once the targets are read: their basis is the same either way.
             weier["free"] = True
+        if args.weier_basis:
+            # Added once the targets are read, from this run's own training snapshots.
+            weier["radiation"]["ratio"] = runs.radiation_ratio(args.weier)
+        if args.weier_rank:
+            weier["rank"] = args.weier_rank
+            started = time.time()
+            modes = runs.radiation_modes(args.weier, args.weier_rank)
+            modes_time = time.time() - started
         architecture["weier"] = weier
     model = model_class(**architecture).to(device=device, dtype=dtype)
+    if modes is not None:
+        model.segcell.set_rank_basis(*modes)
     criterion = ScaledMSELoss(scale=runs.max_rise)
     rest, embedding = model.count_parameters()
 
@@ -828,7 +919,24 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
               + (f", alpha={gate['diffusivity']:.4g} m^2/s, d={gate['thickness'] * 1e3:g} mm, "
                  f"{gate['images']} images either side" if gate["kind"] == "rosenthal" else "")
               + f"; floor p starts at {float(model.segcell.gate_offset):g}")
-    if weier:
+    if weier and args.weier_rank:
+        rho = torch.tensor(weier["radiation"]["ratio"], dtype=torch.float64)
+        lost = float((rho - modes[0] @ modes[1]).norm() / rho.norm())
+        print(f"[setup] weier: {args.weier} age bins on lit straight moves, the solver's own Green "
+              f"function, a laser and a radiation kernel each; ages {weier['ages'][1]} .. "
+              f"{weier['ages'][-1]} steps ({weier['edges'][-1]:.3g} s); laser weights W q, the "
+              f"radiation's W q P (a0 + (N b)(M t)) on {args.weier_rank} directions of the training "
+              f"snapshots' ratios ({modes_time:.1f} s); |rho - P P^T rho| / |rho| = {lost:.3g}; "
+              f"no branch fit (--weier-weight unused)")
+    elif weier and args.weier_basis:
+        ratio = weier["radiation"]["ratio"]
+        print(f"[setup] weier: {args.weier} age bins on lit straight moves, the solver's own Green "
+              f"function, a laser and a radiation kernel each; ages {weier['ages'][1]} .. "
+              f"{weier['ages'][-1]} steps ({weier['edges'][-1]:.3g} s); branch fitted to "
+              f"{WEIER_BASIS_FILE} x {args.weier_weight:g} (horizon {weier_fit['horizon']:.3f} s); "
+              f"weights as ratios to W q, the radiation's from its corpus ratio "
+              f"({min(ratio):.3g} .. {max(ratio):.3g})")
+    elif weier:
         edges = weier["edges"]
         print(f"[setup] weier: {args.weier} heat kernels on lit straight moves, age bins "
               f"{edges[1]:.3g} .. {edges[-1]:.3g} s (log-uniform in depth spread); branch fitted to "
@@ -862,7 +970,7 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
         def make_batch() -> tuple:
             kind, theta, power, _, owner, index, count = runs.inputs(step_index)
             target = step_target
-            aux = (runs.weier_target[step_index], runs.weier_kappa[step_index]) if weier else None
+            aux = (runs.weier_target[step_index], runs.weier_kappa[step_index]) if fit_weier else None
             if args.zero_samples:
                 zk, zt, zp, zi = zero_segments(args.zero_samples, generator=generator, **zero_args)
                 kind = torch.cat([kind, zk]); theta = torch.cat([theta, zt])
@@ -988,7 +1096,7 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
                     loss = ((((predicted - target) / runs.max_rise).pow(2) * keep).sum()
                             / keep.sum().clamp_min(1.0))
                 total = data_loss = loss
-                if weier:
+                if fit_weier:
                     # The real snapshots come first; the no-heat segments have no fitted weights.
                     real = slice(0, args.batch_snapshots)
                     branch = model.segcell.codes(kind[real], theta[real], power[real], index[real])[2]
@@ -1012,13 +1120,13 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
                     optimizer.step()
                 skipped += ~finite
                 scheduler.step()
-            if weier:
+            if fit_weier:
                 loss = data_loss  # what loss/data logs; the weights' fit is loss/weier
 
         if iteration % args.scalar_every == 0 or iteration == 1:
             value = loss.detach().item()
             writer.add_scalar("loss/data", value, iteration)
-            if weier:
+            if fit_weier:
                 writer.add_scalar("loss/weier", float(weier_loss), iteration)
             writer.add_scalar("grad_norm", float(grad_norm), iteration)
             current = learning_rate if scheduler is None else scheduler.get_last_lr()[0]
@@ -1034,14 +1142,14 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
             writer.add_scalar("val/max_error", val["max"], iteration)
             if not patch:
                 writer.add_scalar("zero/mae", zero, iteration)
-            fitted = weier_error() if weier else None
-            if weier:
+            fitted = weier_error() if fit_weier else None
+            if fit_weier:
                 writer.add_scalar("val/weier", fitted, iteration)
             progress.write(
                 f"[{iteration:6d}] data={loss.detach().item():.4e} |grad|={float(grad_norm):8.2e} "
                 f"| val seg RMSE={val['rmse']:7.3f}K MAE={val['mae']:6.3f}K "
                 f"(max {val['max']:7.1f}K) | no-heat MAE={zero:6.3f}K"
-                f"{f' | weier={float(weier_loss):.3e} val={fitted:.3e}' if weier else ''}"
+                f"{f' | weier={float(weier_loss):.3e} val={fitted:.3e}' if fit_weier else ''}"
                 f"{f'  skipped={int(skipped)}' if skipped else ''}"
             )
             best.update(
@@ -1067,7 +1175,7 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
                     "max_power": args.max_power,
                     "params_non_embedding": rest,
                     "params_embedding": embedding,
-                    **({"weier_loss": {"weight": args.weier_weight, **weier_fit}} if weier else {}),
+                    **({"weier_loss": {"weight": args.weier_weight, **weier_fit}} if fit_weier else {}),
                 },
                 step=iteration,
             )
@@ -1088,7 +1196,9 @@ def main(argv: list[str] | None = None, model_name: str = MODEL_NAME,
          "region": str(region_name), "band": str(band),
          **({"cuda_graph": True} if args.cuda_graph else {}),
          **({"weier": args.weier, "weier_weight": args.weier_weight} if weier else {}),
-         **({"weier_free": True} if args.weier_free else {})},
+         **({"weier_free": True} if args.weier_free else {}),
+         **({"weier_basis": True} if args.weier_basis else {}),
+         **({"weier_rank": args.weier_rank} if args.weier_rank else {})},
         {"hparam/val_rmse": best.best},
     )
     writer.close()

@@ -68,21 +68,32 @@ class FourierFilter:
             eye += torch.eye(d, e, device=self.device, dtype=torch.float64)
         return eye.expand(G, d, e)
 
-    def _rise(self, times, fields: Tensor) -> Tensor:
-        """``[Nt, nx, ny, nz - 1]`` rise of the layers above the bottom, float64."""
+    def _cast(self, name: str, dtype: torch.dtype) -> Tensor:
+        """``self.<name>`` (float64) in ``dtype``; the cast is kept while the attribute is the same tensor."""
+        source = getattr(self, name)
+        if source.dtype == dtype:
+            return source
+        hit = self._casts.get((name, dtype)) if hasattr(self, "_casts") else None
+        if hit is None or hit[0] is not source:
+            hit = (source, source.to(dtype))
+            self.__dict__.setdefault("_casts", {})[(name, dtype)] = hit
+        return hit[1]
+
+    def _rise(self, times, fields: Tensor, dtype: torch.dtype = torch.float64) -> Tensor:
+        """``[Nt, nx, ny, nz - 1]`` rise of the layers above the bottom, in ``dtype`` (float64 for the fit)."""
         times = np.asarray(times, dtype=float)
         if self.kind in TEMPORAL and len(times) > 1:
             steps = np.diff(times)
             if not np.allclose(steps, self.dt, rtol=0.0, atol=1e-6):
                 raise ValueError(f"{self.kind} needs evenly spaced times {self.dt:g} s apart, "
                                  f"got steps {steps.min():g}-{steps.max():g} s")
-        return fields.to(self.device, torch.float64).view(len(times), *self.shape)[..., 1:] - self.offset
+        return fields.to(self.device, dtype).view(len(times), *self.shape)[..., 1:] - self.offset
 
     def _to_modes(self, u: Tensor) -> Tensor:
-        return torch.einsum("px,nxyk,qy->npqk", self.cx, u, self.cy)
+        return torch.einsum("px,nxyk,qy->npqk", self._cast("cx", u.dtype), u, self._cast("cy", u.dtype))
 
     def _from_modes(self, a: Tensor) -> Tensor:
-        return torch.einsum("px,npqk,qy->nxyk", self.cx, a, self.cy)
+        return torch.einsum("px,npqk,qy->nxyk", self._cast("cx", a.dtype), a, self._cast("cy", a.dtype))
 
     def statistics(self, times, fields: Tensor, truth: Tensor) -> tuple[Tensor, Tensor, Tensor, int]:
         """``(A [G, d, d], B [G, d, d'], c [G], samples)`` of one run; ``samples`` counts target values."""
@@ -127,28 +138,33 @@ class FourierFilter:
 
     @torch.no_grad()
     def __call__(self, times, fields: Tensor) -> Tensor:
-        """The filtered ``fields`` (same shape, dtype and device)."""
+        """The filtered ``fields`` (same shape, dtype and device).
+
+        Fit in float64, applied in float32: on the 16 evaluation paths a filtered field moves by
+        under 0.01 K and the RMSE does not change, while it runs about 8x faster on a GPU with
+        slow float64 (RTX 3060)."""
         if self.theta is None:
             raise RuntimeError("the filter has no coefficients; fit it first")
-        u = self._rise(times, fields)
+        u = self._rise(times, fields, torch.float32)
+        theta = self._cast("theta", torch.float32)
         Nt, M = u.shape[0], self.M
         nx, ny, nz = self.shape
         if self.kind == "timefir":
             out = u.clone()
             if Nt > 2 * M:
-                out[M:Nt - M] = sum(self.theta[:, l + M, 0] * u[M + l:Nt - M + l] for l in range(-M, M + 1))
+                out[M:Nt - M] = sum(theta[:, l + M, 0] * u[M + l:Nt - M + l] for l in range(-M, M + 1))
         else:
             a = self._to_modes(u)
             if self.kind == "modegain":
-                a = a * self.theta.view(nx, ny, nz - 1)
+                a = a * theta.view(nx, ny, nz - 1)
             elif self.kind == "depth":
-                a = torch.einsum("ngk,gkl->ngl", a.reshape(Nt, nx * ny, nz - 1), self.theta).view(a.shape)
+                a = torch.einsum("ngk,gkl->ngl", a.reshape(Nt, nx * ny, nz - 1), theta).view(a.shape)
             elif Nt > 2 * M:
-                h = self.theta.view(nx, ny, nz - 1, 2 * M + 1)
+                h = theta.view(nx, ny, nz - 1, 2 * M + 1)
                 a = a.clone()
                 a[M:Nt - M] = sum(h[..., l + M] * a[M + l:Nt - M + l] for l in range(-M, M + 1))
             out = self._from_modes(a)
-        result = fields.to(self.device, torch.float64).view(Nt, *self.shape).clone()
+        result = fields.to(self.device, torch.float32).view(Nt, *self.shape).clone()
         result[..., 1:] = out + self.offset
         return result.view(fields.shape).to(fields.device, fields.dtype)
 

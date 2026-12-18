@@ -59,6 +59,29 @@ the free-space one ``W q``, the heat the bin holds::
 
 ``MLP_w``'s last layer starts at 0, so ``w`` starts at ``W q`` and the field at the
 free-space one, ``sum_j G_j W_j q_j``.
+
+On a discrete basis (``"basis": "discrete"``, the solver's own Green function) each
+bin has a laser kernel and a radiation kernel, both read with the same trunk::
+
+    w^L = W q (1 + MLP_w(q))         w^R = W q (rho + MLP_rad(q))
+    F = sum_j (G^L_j w^L_j + G^R_j w^R_j) m_j + b_0
+
+``rho`` each bin's mean radiation-to-laser ratio over the training snapshots, both
+MLPs' last layers started at 0, so the field starts at the physics one with the
+corpus's mean radiation.
+
+With ``rank`` R in a discrete entry the laser's weights are ``W q`` itself and the
+radiation's ratios are kept to R directions ``P [J, R]`` of the training snapshots'
+(:func:`models._segweier.rank_basis`), their amplitudes the SegNet's own branch and
+trunk, multiplied component by component::
+
+    a(r) = (N b) * (M t(r))          b = MLP_b(p),  t = tanh(gamma * x + beta)
+    w^R(r) = W q P (a0 + a(r))       a0 = P^T rho
+    F = sum_j G^L_j W_j q_j + sum_k H_k(r) (a0 + a(r))_k + b_0,   H_k = sum_j G^R_j W_j q_j P_jk
+
+``N, M [R, K]``, ``N`` started at 0, so the field starts at the physics one with
+``rho``'s projection on ``P``. ``P`` and ``a0`` are the trainer's (:meth:`SegCell.set_rank_basis`),
+kept in the state dict.
 """
 
 from __future__ import annotations
@@ -72,7 +95,7 @@ from torch import Tensor, nn
 
 from .._seggate import envelope
 from .._segweier import basis as gaussian_basis
-from .._segweier import bin_count, heating_time, source_weights, weight_unit
+from .._segweier import bin_count, factors, heating_time, is_discrete, source_weights, weight_unit
 from ..sdon.model import AMBIENT_TEMPERATURE, HeatSemigroup, _mlp, smooth_table
 from ..sdon.segments import MOTION_TYPES, ROTATION, STRAIGHT, THETA_DIMS
 
@@ -201,15 +224,43 @@ class SegCell(nn.Module):
             if bins != self.latent_dim:
                 raise ValueError(f"the gaussian readout has {bins} bins, so the latent width must be "
                                  f"{bins}, not {self.latent_dim}")
-            self.mlp_w = _mlp(bins, [int(h) for h in hidden_branch], bins, activation)
-            # With `free`, MLP_w is the ratio's correction, its last layer started at 0 so that
-            # w starts at W q.
-            self.weier_free = bool(self.weier.get("free", False))
-            if self.weier_free:
-                nn.init.zeros_(self.mlp_w[-1].weight)
-                nn.init.zeros_(self.mlp_w[-1].bias)
-            # The `s` of `m = 1 + s * tanh(...)`, started at 0 so that m starts at 1.
-            self.weier_scale = nn.Parameter(torch.zeros(bins))
+            self.weier_rank = int(self.weier.get("rank", 0))
+            if self.weier_rank:
+                # A rank readout: no MLP_w, MLP_rad or s. N (the branch's) starts at 0, so the
+                # amplitudes start at a0; M (the trunk's) at random. P and a0 are the trainer's.
+                if not is_discrete(self.weier):
+                    raise ValueError("a rank readout needs a discrete basis")
+                self.weier_free = False
+                self.weier_discrete = True
+                self.rank_branch = nn.Linear(self.latent_dim, self.weier_rank, bias=False)
+                nn.init.zeros_(self.rank_branch.weight)
+                self.rank_trunk = nn.Linear(self.latent_dim, self.weier_rank, bias=False)
+                self.register_buffer("weier_modes", torch.zeros(bins, self.weier_rank))
+                self.register_buffer("weier_offset", torch.zeros(self.weier_rank))
+            else:
+                self.mlp_w = _mlp(bins, [int(h) for h in hidden_branch], bins, activation)
+                # With `free`, MLP_w is the ratio's correction, its last layer started at 0 so that
+                # w starts at W q.
+                self.weier_free = bool(self.weier.get("free", False))
+                if self.weier_free:
+                    nn.init.zeros_(self.mlp_w[-1].weight)
+                    nn.init.zeros_(self.mlp_w[-1].bias)
+                # A discrete basis gives both families' weights as ratios to W q, each correction
+                # started at 0: the laser's at 1, the radiation's at its corpus mean.
+                self.weier_discrete = is_discrete(self.weier)
+                if self.weier_discrete:
+                    if "ratio" not in self.weier["radiation"]:
+                        raise ValueError("a discrete gaussian readout needs the radiation's ratio "
+                                         "(weier['radiation']['ratio']), which the trainer sets")
+                    nn.init.zeros_(self.mlp_w[-1].weight)
+                    nn.init.zeros_(self.mlp_w[-1].bias)
+                    self.mlp_rad = _mlp(bins, [int(h) for h in hidden_branch], bins, activation)
+                    nn.init.zeros_(self.mlp_rad[-1].weight)
+                    nn.init.zeros_(self.mlp_rad[-1].bias)
+                    self.register_buffer("weier_ratio", torch.tensor(self.weier["radiation"]["ratio"],
+                                                                     dtype=torch.float32), persistent=False)
+                # The `s` of `m = 1 + s * tanh(...)`, started at 0 so that m starts at 1.
+                self.weier_scale = nn.Parameter(torch.zeros(bins))
             # W_j in the field's units, and each layer's depth below the top face (mm).
             self.register_buffer("weier_unit", weight_unit(self.weier) / float(temperature_scale),
                                  persistent=False)
@@ -219,6 +270,12 @@ class SegCell(nn.Module):
     def embedding_parameters(self) -> list[nn.Parameter]:
         return [m.weight for m in (self.embed_a, self.embed_c, self.embed_z,
                                    self.embed_tau, self.embed_l)]
+
+    @torch.no_grad()
+    def set_rank_basis(self, modes: Tensor, offset: Tensor) -> None:
+        """A rank readout's ``P [J, R]`` and ``a0 [R]``, found by the trainer on its training snapshots."""
+        self.weier_modes.copy_(modes)
+        self.weier_offset.copy_(offset)
 
     # -- pieces -----------------------------------------------------------------
 
@@ -290,9 +347,23 @@ class SegCell(nn.Module):
 
         In the field's units (K mm^3 over the temperature scale), so that ``sum_j G_j w_j``
         is the field the SegCell returns.
+
+        On a discrete basis ``b`` is ``[S, 2K]``: a lit row's laser weights ``W q (1 +
+        MLP_w(q))`` then its radiation weights ``W q (rho + MLP_rad(q))``, ``rho`` each bin's
+        corpus ratio; every other row's ``b`` and then 0.
+
+        On a rank readout ``b`` is ``[S, 2K]`` too: every row's own ``b``, then a lit row's
+        ``W q`` and every other row's 0.
         """
         tau, lit = heating_time(kind, theta, self.normalisation)
         q = source_weights(power, tau, self.weier)
+        if self.weier_rank:
+            return torch.cat([b, torch.where(lit[:, None], self.weier_unit * q, torch.zeros_like(q))], 1)
+        if self.weier_discrete:
+            free = self.weier_unit * q
+            weights = torch.cat([free * (1.0 + self.mlp_w(q)),
+                                 free * (self.weier_ratio + self.mlp_rad(q))], 1)
+            return torch.where(lit[:, None], weights, torch.cat([b, torch.zeros_like(b)], 1))
         if self.weier_free:
             weights = self.weier_unit * q * (1.0 + self.mlp_w(q))
         else:
@@ -304,10 +375,15 @@ class SegCell(nn.Module):
         """``[S, X*Y*nz, J]``: the heat kernels a lit straight move is read out on, 0 on the other rows.
 
         ``node_x [S, X]`` and ``node_y [S, Y]`` (mm) are the nodes asked, the whole grid
-        when not given.
+        when not given. On a discrete basis, the kernels' five factors
+        (:func:`models._segweier.factors`) instead: the readout weighs them before it
+        multiplies them out.
         """
         if node_x is None:
             node_x, node_y = self.grid_x[None], self.grid_y[None]
+        if self.weier_discrete:
+            return factors(kind, theta, self.normalisation, node_x, node_y, self.weier_depth,
+                           self.weier)
         return gaussian_basis(kind, theta, self.normalisation, node_x, node_y, self.weier_depth,
                               self.weier)
 
@@ -316,15 +392,56 @@ class SegCell(nn.Module):
         """``[S, N]``: ``sum_j G_j b_j (1 + s_j t_j)`` on a lit straight move, ``<b, t>`` on the rest.
 
         ``trunk [S, N, J]`` is ``tanh(gamma * x + beta)`` and ``basis`` :meth:`gaussian_factor`'s
-        kernels, computed here when not given.
+        kernels, computed here when not given. A discrete basis reads a lit move with
+        :meth:`_discrete_readout`, or :meth:`_rank_readout` on a rank readout.
         """
         if basis is None:
             basis = self.gaussian_factor(kind, theta)
         lit = (kind == STRAIGHT) & (theta[:, 6] > 0.5)
+        if self.weier_discrete:
+            readout = self._rank_readout if self.weier_rank else self._discrete_readout
+            return torch.where(lit[:, None], readout(trunk, b, basis),
+                               torch.bmm(trunk, b[:, : self.latent_dim, None]).squeeze(-1))
         inner = torch.bmm(trunk, b[:, :, None])
         gaussian = (torch.bmm(basis, b[:, :, None])
                     + torch.bmm(basis * trunk, (self.weier_scale * b)[:, :, None]))
         return torch.where(lit[:, None], gaussian.squeeze(-1), inner.squeeze(-1))
+
+    def _discrete_readout(self, trunk: Tensor, b: Tensor, basis: tuple) -> Tensor:
+        """``[S, N]``: ``sum_j (G^L_j w^L_j + G^R_j w^R_j) (1 + s_j t_j)``, both families sharing ``t``.
+
+        Each bin's two kernels are weighed on their plane factors and summed before
+        they are multiplied out over the depth, so only one ``[S, N, J]`` is made.
+        """
+        laser_x, laser_y, shape_x, shape_y, below = basis
+        count = self.latent_dim
+        plane = (torch.einsum("sjx,sjy->sxyj", laser_x * b[:, :count, None], laser_y)
+                 + torch.einsum("sjlx,sjly->sxyj", shape_x * b[:, count:, None, None], shape_y))
+        weighted = (plane[:, :, :, None, :] * below.transpose(1, 2)[:, None, None, :, :])
+        weighted = weighted.reshape(weighted.size(0), -1, count)
+        return weighted.sum(-1) + torch.bmm(weighted * trunk, self.weier_scale.expand(
+            weighted.size(0), -1)[:, :, None]).squeeze(-1)
+
+    def _rank_readout(self, trunk: Tensor, b: Tensor, basis: tuple) -> Tensor:
+        """``[S, N]``: ``sum_j G^L_j W_j q_j + sum_k H_k (a0 + (N b) (M t))_k``, ``H_k = sum_j G^R_j W_j q_j P_jk``.
+
+        Both families are weighed by ``W q`` on their plane factors; the radiation's
+        bins are folded into the ``R`` directions on the depth factor, so the largest
+        piece made is ``[S, N, R]``.
+        """
+        laser_x, laser_y, shape_x, shape_y, below = basis
+        count = self.latent_dim
+        free = b[:, count:]
+        rows, depth = below.size(0), below.size(2)
+        laser = torch.einsum("sjx,sjy->sxyj", laser_x * free[:, :, None], laser_y)
+        radiation = torch.einsum("sjlx,sjly->sxyj", shape_x * free[:, :, None, None], shape_y)
+        plane = laser.size(1) * laser.size(2)
+        field = torch.bmm(laser.reshape(rows, plane, count), below).reshape(rows, -1)
+        folded = (below[:, :, :, None] * self.weier_modes[None, :, None, :]).reshape(rows, count, -1)
+        modes = torch.bmm(radiation.reshape(rows, plane, count), folded).reshape(
+            rows, plane * depth, self.weier_rank)
+        amplitude = self.weier_offset + self.rank_branch(b[:, :count])[:, None, :] * self.rank_trunk(trunk)
+        return field + (modes * amplitude).sum(-1)
 
     def gate_factor(self, kind: Tensor, theta: Tensor, node_x: Tensor | None = None,
                     node_y: Tensor | None = None) -> Tensor | None:
